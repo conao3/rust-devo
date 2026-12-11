@@ -5,6 +5,9 @@ on:
     branches: ["main", "master"]
   push:
     branches: ["main", "master"]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -72,6 +75,20 @@ jobs:
             ${{ runner.os }}-${{ matrix.rust }}-cargo-test-
             ${{ runner.os }}-${{ matrix.rust }}-cargo-
             ${{ runner.os }}-cargo-
+      - name: Install Nix
+        if: github.event_name != 'schedule'
+        uses: cachix/install-nix-action@v32.1.0
+      - name: Add Nix tmux to PATH
+        if: github.event_name != 'schedule'
+        run: |
+          TMUX_DIR="$(nix develop --command bash -c 'dirname "$(command -v tmux)"')"
+          echo "$TMUX_DIR" >> "$GITHUB_PATH"
+      - name: Install distribution tmux (Linux)
+        if: github.event_name == 'schedule' && runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: Install distribution tmux (macOS)
+        if: github.event_name == 'schedule' && runner.os == 'macOS'
+        run: brew install tmux
       - run: cargo check --all-features
       - run: cargo test --all-features
 
@@ -96,6 +113,17 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-coverage-
             ${{ runner.os }}-cargo-
+      - name: Install Nix
+        if: github.event_name != 'schedule'
+        uses: cachix/install-nix-action@v32.1.0
+      - name: Add Nix tmux to PATH
+        if: github.event_name != 'schedule'
+        run: |
+          TMUX_DIR="$(nix develop --command bash -c 'dirname "$(command -v tmux)"')"
+          echo "$TMUX_DIR" >> "$GITHUB_PATH"
+      - name: Install distribution tmux (Linux)
+        if: github.event_name == 'schedule'
+        run: sudo apt-get update && sudo apt-get install -y tmux
       - run: cargo install cargo-llvm-cov
       - run: cargo llvm-cov --all-features --lcov --output-path lcov.info
       - uses: actions/upload-artifact@v7.0.2
