@@ -679,9 +679,19 @@ fn validate_config(cfg: &Config) -> anyhow::Result<()> {
     }
 
     let mut ids = HashMap::new();
+    let mut pane_vars = HashMap::<String, String>::new();
     for (idx, t) in cfg.tasks.iter().enumerate() {
         if ids.insert(t.id.clone(), idx).is_some() {
             bail!("duplicate task id: {}", t.id);
+        }
+        let pane_var = format!("PANE_{}", sanitize_var(&t.id));
+        if let Some(prev_id) = pane_vars.insert(pane_var.clone(), t.id.clone()) {
+            bail!(
+                "task ids {} and {} map to the same pane variable {}",
+                prev_id,
+                t.id,
+                pane_var
+            );
         }
     }
 
@@ -1166,11 +1176,26 @@ fn expand_env_vars(input: &str) -> anyhow::Result<String> {
         if chars.peek() == Some(&'{') {
             chars.next();
             let mut body = String::new();
-            for next in chars.by_ref() {
+            let mut depth = 1usize;
+            while let Some(next) = chars.next() {
+                if next == '$' && chars.peek() == Some(&'{') {
+                    chars.next();
+                    depth += 1;
+                    body.push_str("${");
+                    continue;
+                }
                 if next == '}' {
-                    break;
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    body.push('}');
+                    continue;
                 }
                 body.push(next);
+            }
+            if depth != 0 {
+                bail!("unterminated brace expansion: {input}");
             }
             out.push_str(&expand_brace_body(&body)?);
             continue;
@@ -1196,29 +1221,53 @@ fn expand_env_vars(input: &str) -> anyhow::Result<String> {
     Ok(out)
 }
 
-fn expand_brace_body(body: &str) -> anyhow::Result<String> {
-    if let Some(idx) = body.find(":-") {
-        let name = &body[..idx];
-        let default = &body[idx + 2..];
-        validate_env_var_name(name)?;
-        let value = std::env::var(name).unwrap_or_default();
-        return Ok(if value.is_empty() {
-            expand_env_vars(default)?
-        } else {
-            value
-        });
+fn find_top_level_brace_op(body: &str) -> Option<(usize, &'static str)> {
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'}' && depth > 0 {
+            depth -= 1;
+            i += 1;
+            continue;
+        }
+        if depth == 0 && bytes[i] == b':' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'-' {
+                return Some((i, ":-"));
+            }
+            if bytes[i + 1] == b'+' {
+                return Some((i, ":+"));
+            }
+        }
+        i += 1;
     }
+    None
+}
 
-    if let Some(idx) = body.find(":+") {
+fn expand_brace_body(body: &str) -> anyhow::Result<String> {
+    if let Some((idx, op)) = find_top_level_brace_op(body) {
         let name = &body[..idx];
-        let alt = &body[idx + 2..];
+        let word = &body[idx + 2..];
         validate_env_var_name(name)?;
         let value = std::env::var(name).unwrap_or_default();
-        return Ok(if value.is_empty() {
-            String::new()
-        } else {
-            expand_env_vars(alt)?
-        });
+        return match op {
+            ":-" => Ok(if value.is_empty() {
+                expand_env_vars(word)?
+            } else {
+                value
+            }),
+            ":+" => Ok(if value.is_empty() {
+                String::new()
+            } else {
+                expand_env_vars(word)?
+            }),
+            _ => unreachable!(),
+        };
     }
 
     validate_env_var_name(body)?;
@@ -1816,5 +1865,202 @@ mod tests {
             .expect("cleanup rm -rf");
         assert!(user_pos < unhook_pos);
         assert!(unhook_pos < rm_pos);
+    }
+
+    #[test]
+    fn expand_env_vars_supports_nested_default_braces() {
+        with_env("DEVO_TEST_NESTED_DEF_A", None, || {
+            with_env("DEVO_TEST_NESTED_DEF_B", None, || {
+                assert_eq!(
+                    expand_env_vars("app-${DEVO_TEST_NESTED_DEF_A:-${DEVO_TEST_NESTED_DEF_B:-x}}")
+                        .unwrap(),
+                    "app-x"
+                );
+            });
+            with_env("DEVO_TEST_NESTED_DEF_B", Some("b"), || {
+                assert_eq!(
+                    expand_env_vars("app-${DEVO_TEST_NESTED_DEF_A:-${DEVO_TEST_NESTED_DEF_B:-x}}")
+                        .unwrap(),
+                    "app-b"
+                );
+            });
+        });
+        with_env("DEVO_TEST_NESTED_DEF_A", Some("a"), || {
+            with_env("DEVO_TEST_NESTED_DEF_B", Some("b"), || {
+                assert_eq!(
+                    expand_env_vars("app-${DEVO_TEST_NESTED_DEF_A:-${DEVO_TEST_NESTED_DEF_B:-x}}")
+                        .unwrap(),
+                    "app-a"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn expand_env_vars_supports_nested_alternate_with_default() {
+        with_env("DEVO_TEST_NESTED_ALT_A", None, || {
+            with_env("DEVO_TEST_NESTED_ALT_B", None, || {
+                assert_eq!(
+                    expand_env_vars("${DEVO_TEST_NESTED_ALT_A:+${DEVO_TEST_NESTED_ALT_B:-x}}")
+                        .unwrap(),
+                    ""
+                );
+            });
+        });
+        with_env("DEVO_TEST_NESTED_ALT_A", Some("1"), || {
+            with_env("DEVO_TEST_NESTED_ALT_B", None, || {
+                assert_eq!(
+                    expand_env_vars("${DEVO_TEST_NESTED_ALT_A:+${DEVO_TEST_NESTED_ALT_B:-x}}")
+                        .unwrap(),
+                    "x"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn expand_env_vars_matches_bash_parity_table() {
+        type ParityCase<'a> = (&'a str, &'a [(&'a str, Option<&'a str>)]);
+        let cases: &[ParityCase<'_>] = &[
+            (
+                "plain-$DEVO_PARITY_V1",
+                &[("DEVO_PARITY_V1", Some("hello"))],
+            ),
+            (
+                "braced-${DEVO_PARITY_V2}-end",
+                &[("DEVO_PARITY_V2", Some("world"))],
+            ),
+            (
+                "def-unset-${DEVO_PARITY_V3:-fallback}",
+                &[("DEVO_PARITY_V3", None)],
+            ),
+            (
+                "def-empty-${DEVO_PARITY_V4:-fallback}",
+                &[("DEVO_PARITY_V4", Some(""))],
+            ),
+            (
+                "alt-set-${DEVO_PARITY_V5:+-suffix}",
+                &[("DEVO_PARITY_V5", Some("yes"))],
+            ),
+            (
+                "alt-empty-${DEVO_PARITY_V6:+-suffix}",
+                &[("DEVO_PARITY_V6", Some(""))],
+            ),
+            (
+                "nest2-unset-${DEVO_PARITY_V7A:-${DEVO_PARITY_V7B:-x}}",
+                &[("DEVO_PARITY_V7A", None), ("DEVO_PARITY_V7B", None)],
+            ),
+            (
+                "nest2-second-${DEVO_PARITY_V8A:-${DEVO_PARITY_V8B:-x}}",
+                &[
+                    ("DEVO_PARITY_V8A", Some("")),
+                    ("DEVO_PARITY_V8B", Some("b")),
+                ],
+            ),
+            (
+                "nest2-alt-def-${DEVO_PARITY_V9A:+${DEVO_PARITY_V9B:-x}}",
+                &[("DEVO_PARITY_V9A", Some("on")), ("DEVO_PARITY_V9B", None)],
+            ),
+            (
+                "nest3-unset-${DEVO_PARITY_V10A:-${DEVO_PARITY_V10B:-${DEVO_PARITY_V10C:-z}}}",
+                &[
+                    ("DEVO_PARITY_V10A", None),
+                    ("DEVO_PARITY_V10B", Some("")),
+                    ("DEVO_PARITY_V10C", None),
+                ],
+            ),
+            (
+                "nest3-deep-${DEVO_PARITY_V11A:-${DEVO_PARITY_V11B:+pre-${DEVO_PARITY_V11C:-z}}}",
+                &[
+                    ("DEVO_PARITY_V11A", None),
+                    ("DEVO_PARITY_V11B", Some("1")),
+                    ("DEVO_PARITY_V11C", Some("c")),
+                ],
+            ),
+            (
+                "mixed-${DEVO_PARITY_V12A:-a:+b}-${DEVO_PARITY_V12B:+c:-d}",
+                &[
+                    ("DEVO_PARITY_V12A", None),
+                    ("DEVO_PARITY_V12B", Some("set")),
+                ],
+            ),
+        ];
+
+        for (input, envs) in cases {
+            let mut prev = Vec::new();
+            for (k, v) in *envs {
+                prev.push((*k, std::env::var(k).ok()));
+                match v {
+                    Some(val) => unsafe { std::env::set_var(k, val) },
+                    None => unsafe { std::env::remove_var(k) },
+                }
+            }
+
+            let rust_result = expand_env_vars(input);
+
+            let mut cmd = Process::new("/usr/bin/env");
+            cmd.args(["bash", "-c", &format!("printf %s \"{input}\"")]);
+            for (k, v) in *envs {
+                match v {
+                    Some(val) => {
+                        cmd.env(k, val);
+                    }
+                    None => {
+                        cmd.env_remove(k);
+                    }
+                }
+            }
+            let bash_out = cmd.output().expect("run bash");
+
+            for (k, old) in prev {
+                match old {
+                    Some(val) => unsafe { std::env::set_var(k, val) },
+                    None => unsafe { std::env::remove_var(k) },
+                }
+            }
+
+            assert!(bash_out.status.success(), "bash failed for {input}");
+            let bash_str = String::from_utf8(bash_out.stdout).expect("utf8");
+            assert_eq!(
+                rust_result.unwrap_or_else(|e| panic!("rust failed for {input}: {e}")),
+                bash_str,
+                "mismatch for {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_config_rejects_task_ids_with_colliding_pane_variables() {
+        let cfg = Config {
+            session: Some("test".to_string()),
+            hook_session_closed: None,
+            hook_session_started: None,
+            inherit_env: Vec::new(),
+            tasks: vec![
+                Task {
+                    id: "a-b".to_string(),
+                    pane: Some("root".to_string()),
+                    cmd: CmdSpec::One("echo 1".to_string()),
+                },
+                Task {
+                    id: "a_b".to_string(),
+                    pane: Some("down_of:a-b".to_string()),
+                    cmd: CmdSpec::One("echo 2".to_string()),
+                },
+            ],
+            focus: None,
+        };
+
+        let err = validate_config(&cfg).expect_err("colliding pane vars should be rejected");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("a-b"), "error should mention a-b: {msg}");
+        assert!(msg.contains("a_b"), "error should mention a_b: {msg}");
+        assert!(
+            msg.contains("PANE_A_B"),
+            "error should mention PANE_A_B: {msg}"
+        );
+
+        let valid_cfg = single_task_config(Vec::new());
+        assert!(validate_config(&valid_cfg).is_ok());
     }
 }
