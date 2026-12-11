@@ -15,39 +15,28 @@ if [ "${#DEVO_SESSION_KEY}" -gt 255 ]; then
   echo "devo: the session name is longer than 127 bytes, the limit for its directory name: $SESSION_NAME" >&2
   exit 1
 fi
-DEVO_RUNTIME_DIR="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/devo"
-DEVO_SESSION_DIR="$DEVO_RUNTIME_DIR/$DEVO_SESSION_KEY"
-if [ -L "$DEVO_SESSION_DIR" ]; then
-  echo "refusing to use symbolic link: $DEVO_SESSION_DIR" >&2
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+  DEVO_RUNTIME_DIR="$XDG_RUNTIME_DIR/devo"
+else
+  DEVO_RUNTIME_DIR="${TMPDIR:-/tmp}/devo-$(id -u)"
+fi
+if [ ! -e "$DEVO_RUNTIME_DIR" ] && [ ! -L "$DEVO_RUNTIME_DIR" ]; then
+  mkdir -p -m 700 "$DEVO_RUNTIME_DIR"
+fi
+if [ -L "$DEVO_RUNTIME_DIR" ] || [ ! -d "$DEVO_RUNTIME_DIR" ] || [ ! -O "$DEVO_RUNTIME_DIR" ]; then
+  echo "devo: refusing to use $DEVO_RUNTIME_DIR: not a directory owned by the current user, or a symbolic link" >&2
   exit 1
 fi
-if [ -e "$DEVO_SESSION_DIR" ] && [ ! -O "$DEVO_SESSION_DIR" ]; then
-  echo "refusing to use directory owned by another user: $DEVO_SESSION_DIR" >&2
+chmod 700 "$DEVO_RUNTIME_DIR"
+DEVO_SESSION_DIR="$DEVO_RUNTIME_DIR/$DEVO_SESSION_KEY"
+if [ -L "$DEVO_SESSION_DIR" ] || { [ -e "$DEVO_SESSION_DIR" ] && [ ! -O "$DEVO_SESSION_DIR" ]; }; then
+  echo "devo: refusing to use $DEVO_SESSION_DIR: a symbolic link, or not owned by the current user" >&2
   exit 1
 fi
 rm -rf "$DEVO_SESSION_DIR"
 DEVO_SESSION_ID="$(tmux new-session -d -s "$SESSION_NAME" -P -F '#{session_id}')"
 tmux set-option -t "$DEVO_SESSION_ID" @devo_session_key "$DEVO_SESSION_KEY"
-if [ -L "$DEVO_RUNTIME_DIR" ]; then
-  echo "refusing to use symbolic link: $DEVO_RUNTIME_DIR" >&2
-  exit 1
-fi
-if [ -e "$DEVO_RUNTIME_DIR" ] && [ ! -O "$DEVO_RUNTIME_DIR" ]; then
-  echo "refusing to use directory owned by another user: $DEVO_RUNTIME_DIR" >&2
-  exit 1
-fi
-mkdir -p "$DEVO_RUNTIME_DIR"
-chmod 700 "$DEVO_RUNTIME_DIR"
-if [ -L "$DEVO_SESSION_DIR" ]; then
-  echo "refusing to use symbolic link: $DEVO_SESSION_DIR" >&2
-  exit 1
-fi
-if [ -e "$DEVO_SESSION_DIR" ] && [ ! -O "$DEVO_SESSION_DIR" ]; then
-  echo "refusing to use directory owned by another user: $DEVO_SESSION_DIR" >&2
-  exit 1
-fi
-mkdir -p "$DEVO_SESSION_DIR"
-chmod 700 "$DEVO_SESSION_DIR"
+mkdir -m 700 "$DEVO_SESSION_DIR"
 {
   set +x
   DEVO_ENV_SNAPSHOT="$DEVO_SESSION_DIR/env.sh"

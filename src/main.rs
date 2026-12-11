@@ -834,6 +834,31 @@ const SESSION_KEY_LENGTH_LINES: &[&str] = &[
     "fi",
 ];
 
+/// The session directory lives in a parent directory that the script
+/// verifies before it removes or writes anything and before `new-session`:
+/// a real directory (not a symbolic link) owned by the current user, mode 700.
+const SESSION_DIR_CHECK_LINES: &[&str] = &[
+    "if [ -n \"${XDG_RUNTIME_DIR:-}\" ]; then",
+    "  DEVO_RUNTIME_DIR=\"$XDG_RUNTIME_DIR/devo\"",
+    "else",
+    "  DEVO_RUNTIME_DIR=\"${TMPDIR:-/tmp}/devo-$(id -u)\"",
+    "fi",
+    "if [ ! -e \"$DEVO_RUNTIME_DIR\" ] && [ ! -L \"$DEVO_RUNTIME_DIR\" ]; then",
+    "  mkdir -p -m 700 \"$DEVO_RUNTIME_DIR\"",
+    "fi",
+    "if [ -L \"$DEVO_RUNTIME_DIR\" ] || [ ! -d \"$DEVO_RUNTIME_DIR\" ] || [ ! -O \"$DEVO_RUNTIME_DIR\" ]; then",
+    "  echo \"devo: refusing to use $DEVO_RUNTIME_DIR: not a directory owned by the current user, or a symbolic link\" >&2",
+    "  exit 1",
+    "fi",
+    "chmod 700 \"$DEVO_RUNTIME_DIR\"",
+    "DEVO_SESSION_DIR=\"$DEVO_RUNTIME_DIR/$DEVO_SESSION_KEY\"",
+    "if [ -L \"$DEVO_SESSION_DIR\" ] || { [ -e \"$DEVO_SESSION_DIR\" ] && [ ! -O \"$DEVO_SESSION_DIR\" ]; }; then",
+    "  echo \"devo: refusing to use $DEVO_SESSION_DIR: a symbolic link, or not owned by the current user\" >&2",
+    "  exit 1",
+    "fi",
+    "rm -rf \"$DEVO_SESSION_DIR\"",
+];
+
 fn push_lines(lines: &mut Vec<String>, block: &[&str]) {
     lines.extend(block.iter().map(|line| (*line).to_owned()));
 }
@@ -879,22 +904,7 @@ fn generate_script(
 
     if needs_session_dir {
         push_lines(&mut lines, SESSION_KEY_LENGTH_LINES);
-        lines.push("DEVO_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/devo\"".to_string());
-        lines.push("DEVO_SESSION_DIR=\"$DEVO_RUNTIME_DIR/$DEVO_SESSION_KEY\"".to_string());
-        lines.push("if [ -L \"$DEVO_SESSION_DIR\" ]; then".to_string());
-        lines.push("  echo \"refusing to use symbolic link: $DEVO_SESSION_DIR\" >&2".to_string());
-        lines.push("  exit 1".to_string());
-        lines.push("fi".to_string());
-        lines.push(
-            "if [ -e \"$DEVO_SESSION_DIR\" ] && [ ! -O \"$DEVO_SESSION_DIR\" ]; then".to_string(),
-        );
-        lines.push(
-            "  echo \"refusing to use directory owned by another user: $DEVO_SESSION_DIR\" >&2"
-                .to_string(),
-        );
-        lines.push("  exit 1".to_string());
-        lines.push("fi".to_string());
-        lines.push("rm -rf \"$DEVO_SESSION_DIR\"".to_string());
+        push_lines(&mut lines, SESSION_DIR_CHECK_LINES);
     }
 
     lines.push(
@@ -907,36 +917,7 @@ fn generate_script(
     );
 
     if needs_session_dir {
-        lines.push("if [ -L \"$DEVO_RUNTIME_DIR\" ]; then".to_string());
-        lines.push("  echo \"refusing to use symbolic link: $DEVO_RUNTIME_DIR\" >&2".to_string());
-        lines.push("  exit 1".to_string());
-        lines.push("fi".to_string());
-        lines.push(
-            "if [ -e \"$DEVO_RUNTIME_DIR\" ] && [ ! -O \"$DEVO_RUNTIME_DIR\" ]; then".to_string(),
-        );
-        lines.push(
-            "  echo \"refusing to use directory owned by another user: $DEVO_RUNTIME_DIR\" >&2"
-                .to_string(),
-        );
-        lines.push("  exit 1".to_string());
-        lines.push("fi".to_string());
-        lines.push("mkdir -p \"$DEVO_RUNTIME_DIR\"".to_string());
-        lines.push("chmod 700 \"$DEVO_RUNTIME_DIR\"".to_string());
-        lines.push("if [ -L \"$DEVO_SESSION_DIR\" ]; then".to_string());
-        lines.push("  echo \"refusing to use symbolic link: $DEVO_SESSION_DIR\" >&2".to_string());
-        lines.push("  exit 1".to_string());
-        lines.push("fi".to_string());
-        lines.push(
-            "if [ -e \"$DEVO_SESSION_DIR\" ] && [ ! -O \"$DEVO_SESSION_DIR\" ]; then".to_string(),
-        );
-        lines.push(
-            "  echo \"refusing to use directory owned by another user: $DEVO_SESSION_DIR\" >&2"
-                .to_string(),
-        );
-        lines.push("  exit 1".to_string());
-        lines.push("fi".to_string());
-        lines.push("mkdir -p \"$DEVO_SESSION_DIR\"".to_string());
-        lines.push("chmod 700 \"$DEVO_SESSION_DIR\"".to_string());
+        lines.push("mkdir -m 700 \"$DEVO_SESSION_DIR\"".to_string());
     }
 
     if use_inherit_env {
@@ -1861,11 +1842,14 @@ mod tests {
         let cfg = single_task_config(vec!["APP_ROOT".to_string()]);
         let script = generate_script(&cfg, &run_opts(), None).expect("script");
 
-        assert!(script.contains("${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/devo"));
+        assert!(script.contains("  DEVO_RUNTIME_DIR=\"$XDG_RUNTIME_DIR/devo\""));
+        assert!(script.contains("  DEVO_RUNTIME_DIR=\"${TMPDIR:-/tmp}/devo-$(id -u)\""));
         assert!(script.contains("DEVO_SESSION_DIR=\"$DEVO_RUNTIME_DIR/$DEVO_SESSION_KEY\""));
+        assert!(script.contains("[ -L \"$DEVO_RUNTIME_DIR\" ]"));
+        assert!(script.contains("[ ! -O \"$DEVO_RUNTIME_DIR\" ]"));
         assert!(script.contains("[ -L \"$DEVO_SESSION_DIR\" ]"));
         assert!(script.contains("[ ! -O \"$DEVO_SESSION_DIR\" ]"));
-        assert!(script.contains("chmod 700 \"$DEVO_SESSION_DIR\""));
+        assert!(script.contains("mkdir -m 700 \"$DEVO_SESSION_DIR\""));
         assert!(!script.contains("mktemp"));
     }
 
@@ -2163,8 +2147,8 @@ mod tests {
         }
 
         /// Runs `script` like `start-session` does, with `XDG_RUNTIME_DIR`
-        /// set to the runtime directory unless `envs` overrides it.
-        fn run(&self, script: &str, envs: &[(&str, &Path)]) -> std::process::Output {
+        /// set to the runtime directory unless `configure` changes it.
+        fn run(&self, script: &str, configure: impl FnOnce(&mut Process)) -> std::process::Output {
             let script_path = self.root.join("session.sh");
             fs::write(&script_path, script).expect("write script");
             let path_env = format!(
@@ -2180,9 +2164,7 @@ mod tests {
                 .env("XDG_RUNTIME_DIR", self.runtime_dir())
                 .env("DEVO_STUB_LOG", self.root.join("tmux-calls.log"))
                 .env_remove("TMUX");
-            for (name, value) in envs {
-                command.env(name, value);
-            }
+            configure(&mut command);
             command.output().expect("run generated script")
         }
 
@@ -2262,7 +2244,7 @@ mod tests {
         assert!(!script.contains("$DEVO_RUNTIME_DIR/$SESSION_NAME"));
 
         let stub = StubRun::new();
-        let output = stub.run(&script, &[]);
+        let output = stub.run(&script, |_| {});
         assert!(
             output.status.success(),
             "script failed: {}",
@@ -2288,7 +2270,7 @@ mod tests {
         fs::create_dir_all(&sibling).expect("create sibling dir");
         fs::write(sibling.join("marker"), "keep").expect("write marker");
 
-        let output = stub.run(&named_session_script("../victim", None), &[]);
+        let output = stub.run(&named_session_script("../victim", None), |_| {});
 
         assert!(
             output.status.success(),
@@ -2306,14 +2288,14 @@ mod tests {
     #[test]
     fn session_name_too_long_for_a_directory_name_is_refused_before_anything_is_created() {
         let stub = StubRun::new();
-        let output = stub.run(&named_session_script(&"a".repeat(128), None), &[]);
+        let output = stub.run(&named_session_script(&"a".repeat(128), None), |_| {});
 
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains("longer than 127 bytes"));
         assert!(!stub.tmux_calls().contains("new-session"));
         assert!(!stub.runtime_dir().join("devo").exists());
 
-        let output = stub.run(&named_session_script(&"a".repeat(127), None), &[]);
+        let output = stub.run(&named_session_script(&"a".repeat(127), None), |_| {});
         assert!(
             output.status.success(),
             "script failed: {}",
@@ -2329,7 +2311,7 @@ mod tests {
             let script = generate_script(&cfg, &run_opts(), None).expect("script");
 
             let stub = StubRun::new();
-            let output = stub.run(&script, &[]);
+            let output = stub.run(&script, |_| {});
 
             assert!(!output.status.success());
             assert!(String::from_utf8_lossy(&output.stderr).contains("session name is empty"));
@@ -2361,5 +2343,149 @@ mod tests {
         assert_eq!(match_tmux_session(list, "a"), None);
         assert_eq!(match_tmux_session(list, "dev"), None);
         assert_eq!(match_tmux_session("", "devo"), None);
+    }
+
+    fn position(script: &str, needle: &str) -> usize {
+        script
+            .find(needle)
+            .unwrap_or_else(|| panic!("script should contain {needle:?}"))
+    }
+
+    #[test]
+    fn parent_directory_is_verified_before_any_removal_write_or_new_session() {
+        let mut cfg = single_task_config(vec!["APP_ROOT".to_string()]);
+        cfg.hook_session_closed = Some("echo closed".to_string());
+        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+
+        let parent_check = position(
+            &script,
+            "if [ -L \"$DEVO_RUNTIME_DIR\" ] || [ ! -d \"$DEVO_RUNTIME_DIR\" ] || [ ! -O \"$DEVO_RUNTIME_DIR\" ]; then",
+        );
+        let session_dir_check = position(&script, "if [ -L \"$DEVO_SESSION_DIR\" ]");
+        assert!(parent_check < session_dir_check);
+        assert!(parent_check < position(&script, "chmod "));
+        for later in [
+            "rm -rf ",
+            "tmux new-session",
+            "mkdir -m 700 \"$DEVO_SESSION_DIR\"",
+            "DEVO_ENV_SNAPSHOT=",
+            "cat > ",
+        ] {
+            assert!(
+                session_dir_check < position(&script, later),
+                "{later:?} should come after the directory checks"
+            );
+        }
+        let parent_mkdir = position(&script, "mkdir -p -m 700 \"$DEVO_RUNTIME_DIR\"");
+        assert!(parent_mkdir < parent_check);
+        assert!(position(&script, "-gt 255 ]") < parent_mkdir);
+    }
+
+    #[test]
+    fn parent_directory_that_is_a_symbolic_link_is_refused() {
+        let stub = StubRun::new();
+        let elsewhere = stub.root.join("elsewhere");
+        let held = elsewhere.join(session_key("devo"));
+        fs::create_dir_all(&held).expect("create held dir");
+        fs::write(held.join("marker"), "keep").expect("write marker");
+        std::os::unix::fs::symlink(&elsewhere, stub.runtime_dir().join("devo"))
+            .expect("symlink parent");
+
+        let output = stub.run(&named_session_script("devo", Some("echo closed")), |_| {});
+
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("devo: refusing to use"));
+        assert!(held.join("marker").exists());
+        let entries: Vec<_> = fs::read_dir(&held).expect("read held dir").collect();
+        assert_eq!(entries.len(), 1);
+        assert!(!stub.tmux_calls().contains("new-session"));
+        assert!(!stub.tmux_calls().contains("set-hook"));
+    }
+
+    #[test]
+    fn parent_path_that_is_not_a_directory_is_refused() {
+        let stub = StubRun::new();
+        fs::write(stub.runtime_dir().join("devo"), "keep").expect("write file");
+
+        let output = stub.run(&named_session_script("devo", None), |_| {});
+
+        assert!(!output.status.success());
+        assert_eq!(
+            fs::read_to_string(stub.runtime_dir().join("devo")).expect("read file"),
+            "keep"
+        );
+        assert!(!stub.tmux_calls().contains("new-session"));
+    }
+
+    #[test]
+    fn session_directory_that_is_a_symbolic_link_is_refused() {
+        let stub = StubRun::new();
+        let elsewhere = stub.root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).expect("create elsewhere");
+        fs::write(elsewhere.join("marker"), "keep").expect("write marker");
+        fs::create_dir_all(stub.runtime_dir().join("devo")).expect("create parent");
+        std::os::unix::fs::symlink(
+            &elsewhere,
+            stub.runtime_dir().join("devo").join(session_key("devo")),
+        )
+        .expect("symlink session dir");
+
+        let output = stub.run(&named_session_script("devo", None), |_| {});
+
+        assert!(!output.status.success());
+        assert!(elsewhere.join("marker").exists());
+        assert!(!stub.tmux_calls().contains("new-session"));
+    }
+
+    #[test]
+    fn snapshot_is_mode_600_and_directories_are_mode_700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let stub = StubRun::new();
+        let parent = stub.runtime_dir().join("devo");
+        fs::create_dir_all(&parent).expect("create parent");
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).expect("chmod parent");
+
+        let output = stub.run(&named_session_script("devo", None), |command| {
+            command.env("DEVO_TEST_STUB_ENV", "value");
+        });
+        assert!(
+            output.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let mode = |path: &Path| fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+        let session_dir = parent.join(session_key("devo"));
+        assert_eq!(mode(&parent), 0o700);
+        assert_eq!(mode(&session_dir), 0o700);
+        assert_eq!(mode(&session_dir.join("env.sh")), 0o600);
+    }
+
+    #[test]
+    fn parent_directory_without_xdg_runtime_dir_is_per_user_under_tmpdir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let stub = StubRun::new();
+        let tmpdir = stub.root.join("tmp");
+        fs::create_dir_all(&tmpdir).expect("create tmpdir");
+
+        let output = stub.run(&named_session_script("devo", None), |command| {
+            command.env_remove("XDG_RUNTIME_DIR").env("TMPDIR", &tmpdir);
+        });
+        assert!(
+            output.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let uid = Process::new("id").arg("-u").output().expect("run id -u");
+        let uid = String::from_utf8_lossy(&uid.stdout).trim().to_owned();
+        let parent = tmpdir.join(format!("devo-{uid}"));
+        assert_eq!(
+            fs::metadata(&parent).expect("parent").permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(parent.join(session_key("devo")).join("env.sh").is_file());
     }
 }
