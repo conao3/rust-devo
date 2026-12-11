@@ -660,7 +660,7 @@ fn load_config(path: &Path) -> Result<Config> {
     let body = fs::read_to_string(path).map_err(|error| {
         Failure::Target(format!("failed to read config {}: {error}", path.display()))
     })?;
-    let cfg: Config = serde_yaml::from_str(&body).map_err(|error| {
+    let cfg: Config = serde_norway::from_str(&body).map_err(|error| {
         Failure::Target(format!("failed to parse YAML {}: {error}", path.display()))
     })?;
     validate_config(&cfg).map_err(|error| {
