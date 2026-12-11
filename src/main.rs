@@ -927,7 +927,7 @@ fn generate_script(
 
     push_lines(&mut lines, SESSION_KEY_LINES);
     lines.push(format!(
-        "DEVO_EXISTING_SESSION_ID=\"$(tmux list-sessions -F '{SESSION_LIST_FORMAT}' 2>/dev/null | DEVO_SESSION_NAME=\"$SESSION_NAME\" awk -F '\\t' -v key=\"$DEVO_SESSION_KEY\" '$2 \"\" == key \"\" || $3 \"\" == ENVIRON[\"DEVO_SESSION_NAME\"] \"\" {{ print $1; exit }}' || true)\""
+        "DEVO_EXISTING_SESSION_ID=\"$(tmux list-sessions -F '{SESSION_LIST_FORMAT}' 2>/dev/null | DEVO_SESSION_NAME=\"$SESSION_NAME\" awk -F '\\t' -v key=\"$DEVO_SESSION_KEY\" '$2 \"\" == key \"\" {{ id = $1; exit }} $3 \"\" == ENVIRON[\"DEVO_SESSION_NAME\"] \"\" && named == \"\" {{ named = $1 }} END {{ if (id != \"\") print id; else if (named != \"\") print named }}' || true)\""
     ));
     lines.push("if [ -n \"$DEVO_EXISTING_SESSION_ID\" ]; then".to_string());
     if opts.attach_or_create {
@@ -2196,9 +2196,9 @@ mod tests {
 
     /// Stub `tmux` for running generated scripts: it appends each call to
     /// `$DEVO_STUB_LOG`, fails the command named by `$DEVO_STUB_FAIL`, prints
-    /// ids for the commands whose output the script reads, and reports that no
-    /// session exists.
-    const STUB_TMUX: &str = "#!/usr/bin/env bash\nif [ -n \"${DEVO_STUB_LOG:-}\" ]; then printf '%s\\n' \"$*\" >> \"$DEVO_STUB_LOG\"; fi\nif [ \"${1:-}\" = \"${DEVO_STUB_FAIL:-}\" ]; then exit 1; fi\ncase \"${1:-}\" in\n  new-session) echo '$0' ;;\n  list-panes|split-window) echo '%0' ;;\n  list-sessions) exit 1 ;;\nesac\nexit 0\n";
+    /// ids for the commands whose output the script reads, and lists the
+    /// sessions in `$DEVO_STUB_SESSIONS` (no server when it is empty).
+    const STUB_TMUX: &str = "#!/usr/bin/env bash\nif [ -n \"${DEVO_STUB_LOG:-}\" ]; then printf '%s\\n' \"$*\" >> \"$DEVO_STUB_LOG\"; fi\nif [ \"${1:-}\" = \"${DEVO_STUB_FAIL:-}\" ]; then exit 1; fi\ncase \"${1:-}\" in\n  new-session) echo '$0' ;;\n  list-panes|split-window) echo '%0' ;;\n  list-sessions) if [ -n \"${DEVO_STUB_SESSIONS:-}\" ]; then printf '%s\\n' \"$DEVO_STUB_SESSIONS\"; else exit 1; fi ;;\nesac\nexit 0\n";
 
     struct StubRun {
         root: PathBuf,
@@ -2425,6 +2425,11 @@ mod tests {
         assert_eq!(match_tmux_session(list, "a"), None);
         assert_eq!(match_tmux_session(list, "dev"), None);
         assert_eq!(match_tmux_session("", "devo"), None);
+        let named_first = format!("$4\t\tdevo\n$5\t{}\trenamed\n", session_key("devo"));
+        assert_eq!(
+            match_tmux_session(&named_first, "devo").as_deref(),
+            Some("$5")
+        );
     }
 
     fn position(script: &str, needle: &str) -> usize {
@@ -2624,5 +2629,95 @@ mod tests {
                     .into_owned()
             })
             .collect()
+    }
+
+    fn existing_session_script(attach_or_create: bool) -> String {
+        let cfg = single_task_config(vec!["DEVO_TEST_STUB_ENV".to_string()]);
+        let opts = RunOptions::new(Some("devo".to_owned()), false, attach_or_create, false);
+        generate_script(&cfg, &opts, None).expect("script")
+    }
+
+    /// Places a session directory for `devo` holding `cleanup.sh`.
+    fn place_session_directory(stub: &StubRun) -> PathBuf {
+        let session_dir = stub.runtime_dir().join("devo").join(session_key("devo"));
+        fs::create_dir_all(&session_dir).expect("create session dir");
+        fs::write(session_dir.join("cleanup.sh"), "keep").expect("write cleanup.sh");
+        session_dir
+    }
+
+    #[test]
+    fn existing_session_with_the_key_keeps_its_directory_and_is_not_created_again() {
+        let stub = StubRun::new();
+        let session_dir = place_session_directory(&stub);
+        let sessions = format!("$7\t{}\trenamed", session_key("devo"));
+
+        let output = stub.run(&existing_session_script(false), |command| {
+            command.env("DEVO_STUB_SESSIONS", &sessions);
+        });
+
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("already exists"));
+        assert!(session_dir.join("cleanup.sh").is_file());
+        assert!(!stub.tmux_calls().contains("new-session"));
+    }
+
+    #[test]
+    fn existing_session_with_the_exact_name_keeps_its_directory_and_is_not_created_again() {
+        let stub = StubRun::new();
+        let session_dir = place_session_directory(&stub);
+
+        let output = stub.run(&existing_session_script(false), |command| {
+            command.env("DEVO_STUB_SESSIONS", "$3\t\tdevox\n$7\t\tdevo");
+        });
+
+        assert!(!output.status.success());
+        assert!(session_dir.join("cleanup.sh").is_file());
+        assert!(!stub.tmux_calls().contains("new-session"));
+    }
+
+    #[test]
+    fn attach_or_create_attaches_to_the_existing_session_by_id_preferring_the_key() {
+        let stub = StubRun::new();
+        let session_dir = place_session_directory(&stub);
+        let sessions = format!("$3\t\tdevo\n$7\t{}\trenamed", session_key("devo"));
+
+        let output = stub.run(&existing_session_script(true), |command| {
+            command.env("DEVO_STUB_SESSIONS", &sessions);
+        });
+
+        assert!(
+            output.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stub.tmux_calls().contains("attach-session -t $7\n"));
+        assert!(!stub.tmux_calls().contains("new-session"));
+        assert!(session_dir.join("cleanup.sh").is_file());
+    }
+
+    #[test]
+    fn stale_session_directory_is_replaced_when_no_session_of_that_name_exists() {
+        let stub = StubRun::new();
+        let session_dir = place_session_directory(&stub);
+        fs::write(session_dir.join("env.sh"), "stale").expect("write stale env.sh");
+
+        let output = stub.run(&existing_session_script(false), |command| {
+            command
+                .env("DEVO_STUB_SESSIONS", "$3\t\tother")
+                .env("DEVO_TEST_STUB_ENV", "fresh");
+        });
+
+        assert!(
+            output.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let env = fs::read_to_string(session_dir.join("env.sh")).expect("read env.sh");
+        assert!(env.contains("DEVO_TEST_STUB_ENV=fresh"), "env.sh: {env}");
+        assert!(!env.contains("stale"));
+        assert_ne!(
+            fs::read_to_string(session_dir.join("cleanup.sh")).expect("read cleanup.sh"),
+            "keep"
+        );
     }
 }

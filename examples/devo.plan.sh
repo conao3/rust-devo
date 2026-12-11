@@ -6,7 +6,7 @@ if [ -z "$DEVO_SESSION_KEY" ]; then
   echo "devo: the session name is empty" >&2
   exit 1
 fi
-DEVO_EXISTING_SESSION_ID="$(tmux list-sessions -F '#{session_id}	#{@devo_session_key}	#{session_name}' 2>/dev/null | DEVO_SESSION_NAME="$SESSION_NAME" awk -F '\t' -v key="$DEVO_SESSION_KEY" '$2 "" == key "" || $3 "" == ENVIRON["DEVO_SESSION_NAME"] "" { print $1; exit }' || true)"
+DEVO_EXISTING_SESSION_ID="$(tmux list-sessions -F '#{session_id}	#{@devo_session_key}	#{session_name}' 2>/dev/null | DEVO_SESSION_NAME="$SESSION_NAME" awk -F '\t' -v key="$DEVO_SESSION_KEY" '$2 "" == key "" { id = $1; exit } $3 "" == ENVIRON["DEVO_SESSION_NAME"] "" && named == "" { named = $1 } END { if (id != "") print id; else if (named != "") print named }' || true)"
 if [ -n "$DEVO_EXISTING_SESSION_ID" ]; then
   echo "devo: tmux session already exists: $SESSION_NAME" >&2
   exit 1
