@@ -44,6 +44,10 @@ struct IsolatedTmux {
 
 impl IsolatedTmux {
     fn new(test_name: &str) -> Self {
+        Self::with_runtime_dir(test_name, "runtime")
+    }
+
+    fn with_runtime_dir(test_name: &str, runtime_dir_name: &str) -> Self {
         let real_tmux = find_real_tmux();
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -51,7 +55,7 @@ impl IsolatedTmux {
 
         let root = env::temp_dir().join(format!("devo-e2e-{pid}-{seq}-{test_name}"));
         let bin_dir = root.join("bin");
-        let runtime_dir = root.join("runtime");
+        let runtime_dir = root.join(runtime_dir_name);
         fs::create_dir_all(&bin_dir).expect("create wrapper bin dir");
         fs::create_dir_all(&runtime_dir).expect("create runtime dir");
 
@@ -149,6 +153,202 @@ impl Drop for IsolatedTmux {
             .output();
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+fn output_text(output: &std::process::Output) -> String {
+    format!(
+        "status: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .map(|read| {
+            read.map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+impl IsolatedTmux {
+    fn describe(&self, config_path: &Path, session_name: &str) -> Value {
+        let output = self
+            .devo_cmd()
+            .args(["--output", "json", "session", "describe-session", "--file"])
+            .arg(config_path)
+            .arg("--session-name")
+            .arg(session_name)
+            .output()
+            .expect("run describe-session");
+        assert!(
+            output.status.success(),
+            "describe-session failed: {}",
+            output_text(&output)
+        );
+        serde_json::from_slice(&output.stdout).expect("parse describe-session JSON")
+    }
+
+    /// Starts, describes and stops a session named `session_name`, then
+    /// waits up to 5 seconds until its directory and its `session-closed`
+    /// hook are gone and, when given, `hook_marker` exists.
+    fn run_lifecycle(
+        &self,
+        session_name: &str,
+        hook_session_closed: &str,
+        hook_marker: Option<&Path>,
+    ) {
+        let config_path = self.root().join("devo.yaml");
+        let config = format!(
+            "inherit_env:\n  - DEVO_E2E_ENV\nhook_session_closed: {}\ntasks:\n  - id: alpha\n    cmd: \"echo alpha\"\n  - id: beta\n    pane: right_of:alpha\n    cmd: \"echo beta\"\n",
+            serde_json::to_string(hook_session_closed).expect("quote hook"),
+        );
+        fs::write(&config_path, config).expect("write devo.yaml");
+
+        let start = self
+            .devo_cmd()
+            .env("DEVO_E2E_ENV", "devo-e2e-value")
+            .args(["session", "start-session", "--file"])
+            .arg(&config_path)
+            .arg("--session-name")
+            .arg(session_name)
+            .output()
+            .expect("run start-session");
+        assert!(
+            start.status.success(),
+            "start-session failed: {}",
+            output_text(&start)
+        );
+
+        let devo_dir = self.runtime_dir().join("devo");
+        assert_eq!(entries(&devo_dir), vec![session_key(session_name)]);
+        assert!(devo_dir
+            .join(session_key(session_name))
+            .join("env.sh")
+            .is_file());
+        assert!(
+            self.show_global_hooks().contains("session-closed["),
+            "expected global session-closed hook to be registered after start-session"
+        );
+
+        let described = self.describe(&config_path, session_name);
+        assert_eq!(described["Exists"], Value::Bool(true));
+        assert_eq!(
+            described["SessionName"],
+            Value::String(session_name.to_owned())
+        );
+        let pane_task_ids: Vec<&str> = described["Panes"]
+            .as_array()
+            .expect("Panes array")
+            .iter()
+            .filter_map(|p| p["TaskId"].as_str())
+            .collect();
+        assert!(
+            pane_task_ids.contains(&"alpha"),
+            "Panes[].TaskId: {pane_task_ids:?}"
+        );
+        assert!(
+            pane_task_ids.contains(&"beta"),
+            "Panes[].TaskId: {pane_task_ids:?}"
+        );
+
+        let stop = self
+            .devo_cmd()
+            .args(["session", "stop-session", "--file"])
+            .arg(&config_path)
+            .arg("--session-name")
+            .arg(session_name)
+            .output()
+            .expect("run stop-session");
+        assert!(
+            stop.status.success(),
+            "stop-session failed: {}",
+            output_text(&stop)
+        );
+
+        assert_eq!(
+            self.describe(&config_path, session_name)["Exists"],
+            Value::Bool(false)
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let devo_entries = entries(&devo_dir);
+            let runtime_entries = entries(self.runtime_dir());
+            let hooks = self.show_global_hooks();
+            let hook_ran = hook_marker.is_none_or(Path::exists);
+            let hook_removed = !hooks.contains("session-closed[");
+            if devo_entries.is_empty() && runtime_entries == ["devo"] && hook_ran && hook_removed {
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "cleanup did not finish within 5s for {session_name:?}: devo dir entries {devo_entries:?}, runtime dir entries {runtime_entries:?}, hook_ran={hook_ran}, hook_removed={hook_removed}\nhooks:\n{hooks}"
+                );
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn touch_hook(harness: &IsolatedTmux) -> (String, PathBuf) {
+    let marker = harness.root().join("hook-ran");
+    let hook = format!(
+        "touch {}",
+        sh_single_quote(marker.to_str().expect("marker utf-8"))
+    );
+    (hook, marker)
+}
+
+#[test]
+fn e2e_session_name_with_a_space_is_cleaned_up() {
+    let harness = IsolatedTmux::new("space");
+    let (hook, marker) = touch_hook(&harness);
+    harness.run_lifecycle("my app", &hook, Some(&marker));
+}
+
+#[test]
+fn e2e_session_name_with_a_single_quote_is_cleaned_up() {
+    let harness = IsolatedTmux::new("quote");
+    let (hook, marker) = touch_hook(&harness);
+    harness.run_lifecycle("it's", &hook, Some(&marker));
+}
+
+#[test]
+fn e2e_session_name_with_a_slash_is_cleaned_up() {
+    let harness = IsolatedTmux::new("slash");
+    let (hook, marker) = touch_hook(&harness);
+    harness.run_lifecycle("feature/x", &hook, Some(&marker));
+}
+
+#[test]
+fn e2e_session_name_with_a_parent_component_is_cleaned_up() {
+    let harness = IsolatedTmux::new("dotdot");
+    let (hook, marker) = touch_hook(&harness);
+    harness.run_lifecycle("../x", &hook, Some(&marker));
+}
+
+#[test]
+fn e2e_failing_session_closed_hook_still_cleans_up() {
+    let harness = IsolatedTmux::new("failhook");
+    harness.run_lifecycle("devo-e2e-fail", "false", None);
+}
+
+#[test]
+fn e2e_runtime_dir_with_a_space_is_cleaned_up() {
+    let harness = IsolatedTmux::with_runtime_dir("rtspace", "run time's #1 $dir");
+    let (hook, marker) = touch_hook(&harness);
+    harness.run_lifecycle("devo-e2e-rt", &hook, Some(&marker));
 }
 
 #[test]

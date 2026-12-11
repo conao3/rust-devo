@@ -859,6 +859,41 @@ const SESSION_DIR_CHECK_LINES: &[&str] = &[
     "rm -rf \"$DEVO_SESSION_DIR\"",
 ];
 
+/// The cleanup script starts with its session's id, directory and name,
+/// quoted for bash.
+const CLEANUP_SCRIPT_HEAD_LINES: &[&str] = &[
+    "DEVO_SESSION_CLEANUP_SCRIPT=\"$DEVO_SESSION_DIR/cleanup.sh\"",
+    "{",
+    "  printf '#!/usr/bin/env bash\\n'",
+    "  printf 'devo_session_id=%q\\n' \"$DEVO_SESSION_ID\"",
+    "  printf 'devo_session_dir=%q\\n' \"$DEVO_SESSION_DIR\"",
+    "  printf 'devo_session_name=%q\\n' \"$SESSION_NAME\"",
+    "} > \"$DEVO_SESSION_CLEANUP_SCRIPT\"",
+];
+
+/// The cleanup script acts only for the session id it gets as its first
+/// argument. Its EXIT trap unregisters the hook and removes the session
+/// directory whatever the exit status of `hook_session_closed`, which runs
+/// in a subshell after it.
+const CLEANUP_SCRIPT_BODY_LINES: &[&str] = &[
+    "if [ \"\\${1-}\" != \"\\$devo_session_id\" ]; then",
+    "  exit 0",
+    "fi",
+    "trap 'tmux set-hook -gu \"session-closed[$DEVO_HOOK_INDEX]\" || true; rm -rf -- \"\\$devo_session_dir\"' EXIT",
+    "export SESSION_NAME=\"\\$devo_session_name\"",
+    "(",
+    "set -euo pipefail -o posix",
+];
+
+/// The hook runs `run-shell '<cleanup script>' '#{hook_session}'`. The script
+/// path is quoted for the shell, its `#` doubled for the tmux format, and the
+/// whole command quoted again for the tmux command parser.
+const CLEANUP_HOOK_LINES: &[&str] = &[
+    r#"DEVO_HOOK_COMMAND="'$(printf '%s' "$DEVO_SESSION_CLEANUP_SCRIPT" | sed -e "s/'/'\\\\''/g" -e 's/#/##/g')' '#{hook_session}'""#,
+    r#"DEVO_HOOK_COMMAND="run-shell '$(printf '%s' "$DEVO_HOOK_COMMAND" | sed "s/'/'\\\\''/g")'""#,
+    r#"tmux set-hook -g "session-closed[$DEVO_HOOK_INDEX]" "$DEVO_HOOK_COMMAND""#,
+];
+
 fn push_lines(lines: &mut Vec<String>, block: &[&str]) {
     lines.extend(block.iter().map(|line| (*line).to_owned()));
 }
@@ -943,38 +978,25 @@ fn generate_script(
         );
         lines.push("# https://github.com/tmux/tmux/issues/4267".to_string());
         lines.push(
-            "# Workaround: use a global session-closed hook and filter by #{hook_session_name}."
+            "# Workaround: use a global session-closed hook and filter by #{hook_session}."
                 .to_string(),
         );
         lines.push(
             "DEVO_HOOK_INDEX=$(( $(printf '%s' \"$SESSION_NAME\" | cksum | cut -d' ' -f1) % 2147483647 ))".to_string(),
         );
-        lines.push("DEVO_SESSION_CLEANUP_SCRIPT=\"$DEVO_SESSION_DIR/cleanup.sh\"".to_string());
-        lines.push("cat > \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<__DEVO_HOOK__".to_string());
-        lines.push("#!/usr/bin/env bash".to_string());
-        lines.push("set -euo pipefail -o posix".to_string());
-        lines.push("hook_session_name=\"\\$1\"".to_string());
-        lines.push("target_session_name=\"\\$2\"".to_string());
-        lines.push(
-            "if [ \"\\$hook_session_name\" != \"\\$target_session_name\" ]; then".to_string(),
-        );
-        lines.push("  exit 0".to_string());
-        lines.push("fi".to_string());
-        lines.push("export SESSION_NAME=\"\\$target_session_name\"".to_string());
+        push_lines(&mut lines, CLEANUP_SCRIPT_HEAD_LINES);
+        lines.push("cat >> \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<__DEVO_HOOK__".to_string());
+        push_lines(&mut lines, CLEANUP_SCRIPT_BODY_LINES);
         if let Some(hook) = &cfg.hook_session_closed {
             let normalized_hook = normalize_session_closed_hook(hook);
             for line in normalized_hook.lines() {
                 lines.push(line.to_string());
             }
         }
-        lines.push("tmux set-hook -gu \"session-closed[$DEVO_HOOK_INDEX]\" || true".to_string());
-        lines.push("rm -rf \"$DEVO_SESSION_DIR\"".to_string());
+        lines.push(")".to_string());
         lines.push("__DEVO_HOOK__".to_string());
         lines.push("chmod +x \"$DEVO_SESSION_CLEANUP_SCRIPT\"".to_string());
-        lines.push(
-            "tmux set-hook -g \"session-closed[$DEVO_HOOK_INDEX]\" \"run-shell '$DEVO_SESSION_CLEANUP_SCRIPT #{hook_session_name} $SESSION_NAME'\""
-                .to_string(),
-        );
+        push_lines(&mut lines, CLEANUP_HOOK_LINES);
     }
 
     lines.push(
@@ -1859,63 +1881,120 @@ mod tests {
         cfg.hook_session_closed = Some("echo closed".to_string());
         let script = generate_script(&cfg, &run_opts(), None).expect("script");
 
-        let hook_index_pos = script
-            .find("DEVO_HOOK_INDEX=")
-            .expect("DEVO_HOOK_INDEX assignment");
-        let heredoc_pos = script
-            .find("cat > \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<__DEVO_HOOK__")
-            .expect("cleanup heredoc");
+        let hook_index_pos = position(&script, "DEVO_HOOK_INDEX=");
+        let heredoc_pos = position(
+            &script,
+            "cat >> \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<__DEVO_HOOK__",
+        );
         assert!(hook_index_pos < heredoc_pos);
     }
+
+    fn cleanup_heredoc(script: &str) -> &str {
+        let start = position(
+            script,
+            "cat >> \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<__DEVO_HOOK__",
+        );
+        let end = start + position(&script[start..], "\n__DEVO_HOOK__");
+        &script[start..end]
+    }
+
+    const CLEANUP_TRAP: &str = "trap 'tmux set-hook -gu \"session-closed[$DEVO_HOOK_INDEX]\" || true; rm -rf -- \"\\$devo_session_dir\"' EXIT";
 
     #[test]
     fn cleanup_hook_is_registered_for_inherit_env_without_hook_session_closed() {
         let cfg = single_task_config(vec!["APP_ROOT".to_string()]);
         let script = generate_script(&cfg, &run_opts(), None).expect("script");
 
-        assert!(script.contains("tmux set-hook -g \"session-closed[$DEVO_HOOK_INDEX]\""));
-        let heredoc_start = script
-            .find("cat > \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<__DEVO_HOOK__")
-            .expect("cleanup heredoc");
-        let heredoc_end = script[heredoc_start..]
-            .find("\n__DEVO_HOOK__")
-            .map(|offset| heredoc_start + offset)
-            .expect("cleanup heredoc end");
-        let heredoc = &script[heredoc_start..heredoc_end];
-        let unhook_pos = heredoc
-            .find("tmux set-hook -gu \"session-closed[$DEVO_HOOK_INDEX]\"")
-            .expect("cleanup unhook");
-        let rm_pos = heredoc
-            .find("rm -rf \"$DEVO_SESSION_DIR\"")
-            .expect("cleanup rm -rf");
-        assert!(unhook_pos < rm_pos);
+        assert!(script.contains(
+            "tmux set-hook -g \"session-closed[$DEVO_HOOK_INDEX]\" \"$DEVO_HOOK_COMMAND\""
+        ));
+        assert!(cleanup_heredoc(&script).contains(CLEANUP_TRAP));
     }
 
     #[test]
-    fn cleanup_hook_runs_user_hook_before_unhook_and_dir_removal() {
+    fn cleanup_removal_does_not_depend_on_the_user_hook_status() {
         let mut cfg = single_task_config(vec!["APP_ROOT".to_string()]);
         cfg.hook_session_closed = Some("echo user-cleanup".to_string());
         let script = generate_script(&cfg, &run_opts(), None).expect("script");
+        let heredoc = cleanup_heredoc(&script);
 
-        let heredoc_start = script
-            .find("cat > \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<__DEVO_HOOK__")
-            .expect("cleanup heredoc");
-        let heredoc_end = script[heredoc_start..]
-            .find("\n__DEVO_HOOK__")
-            .map(|offset| heredoc_start + offset)
-            .expect("cleanup heredoc end");
-        let heredoc = &script[heredoc_start..heredoc_end];
-        let user_pos = heredoc.find("echo user-cleanup").expect("user hook");
-        let unhook_pos = heredoc
-            .find("tmux set-hook -gu \"session-closed[$DEVO_HOOK_INDEX]\"")
-            .expect("cleanup unhook");
-        let rm_pos = heredoc
-            .find("rm -rf \"$DEVO_SESSION_DIR\"")
-            .expect("cleanup rm -rf");
-        assert!(user_pos < unhook_pos);
-        assert!(unhook_pos < rm_pos);
+        let filter_pos = position(
+            heredoc,
+            "if [ \"\\${1-}\" != \"\\$devo_session_id\" ]; then",
+        );
+        let trap_pos = position(heredoc, CLEANUP_TRAP);
+        let subshell_pos = position(heredoc, "\n(\nset -euo pipefail -o posix\n");
+        let user_pos = position(heredoc, "echo user-cleanup");
+        assert!(filter_pos < trap_pos);
+        assert!(trap_pos < subshell_pos);
+        assert!(subshell_pos < user_pos);
+        assert!(heredoc[user_pos..].contains("\n)"));
+        assert!(!heredoc[..subshell_pos].contains("set -e"));
     }
 
+    #[test]
+    fn cleanup_hook_command_passes_one_quoted_script_path_and_the_session_id() {
+        let script = named_session_script("devo", None);
+        assert!(script.contains(
+            r#"DEVO_HOOK_COMMAND="'$(printf '%s' "$DEVO_SESSION_CLEANUP_SCRIPT" | sed -e "s/'/'\\\\''/g" -e 's/#/##/g')' '#{hook_session}'""#
+        ));
+        assert!(script.contains(
+            r#"DEVO_HOOK_COMMAND="run-shell '$(printf '%s' "$DEVO_HOOK_COMMAND" | sed "s/'/'\\\\''/g")'""#
+        ));
+        assert!(!script.contains("#{hook_session_name}"));
+    }
+
+    /// Runs the start script with the stub, then the cleanup script it wrote,
+    /// as the hook would, with `hook_session` as its argument.
+    fn run_cleanup(
+        stub: &StubRun,
+        session: &str,
+        hook_session_closed: Option<&str>,
+        hook_session: &str,
+    ) -> PathBuf {
+        let output = stub.run(&named_session_script(session, hook_session_closed), |_| {});
+        assert!(
+            output.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let session_dir = stub.runtime_dir().join("devo").join(session_key(session));
+        let cleanup = session_dir.join("cleanup.sh");
+        assert!(cleanup.is_file());
+        let path_env = format!(
+            "{}:{}",
+            stub.root.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Process::new(&cleanup)
+            .arg(hook_session)
+            .env("PATH", path_env)
+            .env("DEVO_STUB_LOG", stub.root.join("tmux-calls.log"))
+            .output()
+            .expect("run cleanup script");
+        session_dir
+    }
+
+    #[test]
+    fn cleanup_script_removes_its_directory_and_hook_after_a_failing_user_hook() {
+        for session in ["my app", "it's", "say \"hi\" $x \\ 日本"] {
+            let stub = StubRun::new();
+            let session_dir = run_cleanup(&stub, session, Some("false\necho not-reached"), "$0");
+            assert!(!session_dir.exists(), "{session:?}: directory left behind");
+            assert!(
+                stub.tmux_calls().contains("set-hook -gu session-closed["),
+                "{session:?}: hook not unregistered"
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_script_ignores_other_sessions() {
+        let stub = StubRun::new();
+        let session_dir = run_cleanup(&stub, "devo", Some("echo closed"), "$1");
+        assert!(session_dir.join("cleanup.sh").is_file());
+        assert!(!stub.tmux_calls().contains("set-hook -gu"));
+    }
     #[test]
     fn expand_env_vars_supports_nested_default_braces() {
         with_env("DEVO_TEST_NESTED_DEF_A", None, || {
@@ -2369,7 +2448,7 @@ mod tests {
             "tmux new-session",
             "mkdir -m 700 \"$DEVO_SESSION_DIR\"",
             "DEVO_ENV_SNAPSHOT=",
-            "cat > ",
+            "> \"$DEVO_SESSION_CLEANUP_SCRIPT\"",
         ] {
             assert!(
                 session_dir_check < position(&script, later),

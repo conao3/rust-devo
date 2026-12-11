@@ -51,24 +51,30 @@ mkdir -m 700 "$DEVO_SESSION_DIR"
 } 2>/dev/null
 # tmux set-hook -t <session> session-closed may not fire due to tmux issue #4267
 # https://github.com/tmux/tmux/issues/4267
-# Workaround: use a global session-closed hook and filter by #{hook_session_name}.
+# Workaround: use a global session-closed hook and filter by #{hook_session}.
 DEVO_HOOK_INDEX=$(( $(printf '%s' "$SESSION_NAME" | cksum | cut -d' ' -f1) % 2147483647 ))
 DEVO_SESSION_CLEANUP_SCRIPT="$DEVO_SESSION_DIR/cleanup.sh"
-cat > "$DEVO_SESSION_CLEANUP_SCRIPT" <<__DEVO_HOOK__
-#!/usr/bin/env bash
-set -euo pipefail -o posix
-hook_session_name="\$1"
-target_session_name="\$2"
-if [ "\$hook_session_name" != "\$target_session_name" ]; then
+{
+  printf '#!/usr/bin/env bash\n'
+  printf 'devo_session_id=%q\n' "$DEVO_SESSION_ID"
+  printf 'devo_session_dir=%q\n' "$DEVO_SESSION_DIR"
+  printf 'devo_session_name=%q\n' "$SESSION_NAME"
+} > "$DEVO_SESSION_CLEANUP_SCRIPT"
+cat >> "$DEVO_SESSION_CLEANUP_SCRIPT" <<__DEVO_HOOK__
+if [ "\${1-}" != "\$devo_session_id" ]; then
   exit 0
 fi
-export SESSION_NAME="\$target_session_name"
+trap 'tmux set-hook -gu "session-closed[$DEVO_HOOK_INDEX]" || true; rm -rf -- "\$devo_session_dir"' EXIT
+export SESSION_NAME="\$devo_session_name"
+(
+set -euo pipefail -o posix
 echo end
-tmux set-hook -gu "session-closed[$DEVO_HOOK_INDEX]" || true
-rm -rf "$DEVO_SESSION_DIR"
+)
 __DEVO_HOOK__
 chmod +x "$DEVO_SESSION_CLEANUP_SCRIPT"
-tmux set-hook -g "session-closed[$DEVO_HOOK_INDEX]" "run-shell '$DEVO_SESSION_CLEANUP_SCRIPT #{hook_session_name} $SESSION_NAME'"
+DEVO_HOOK_COMMAND="'$(printf '%s' "$DEVO_SESSION_CLEANUP_SCRIPT" | sed -e "s/'/'\\\\''/g" -e 's/#/##/g')' '#{hook_session}'"
+DEVO_HOOK_COMMAND="run-shell '$(printf '%s' "$DEVO_HOOK_COMMAND" | sed "s/'/'\\\\''/g")'"
+tmux set-hook -g "session-closed[$DEVO_HOOK_INDEX]" "$DEVO_HOOK_COMMAND"
 ROOT_PANE="$(tmux list-panes -t "$DEVO_SESSION_ID" -F '#{pane_id}' | head -n1)"
 PANE_BACKEND="$ROOT_PANE"
 tmux select-pane -t "${PANE_BACKEND}" -T 'backend'
