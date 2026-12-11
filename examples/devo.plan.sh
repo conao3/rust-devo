@@ -1,20 +1,33 @@
 #!/usr/bin/env bash
 set -euxo pipefail -o posix
 SESSION_NAME="${SESSION_NAME:?session is not set and SESSION_NAME is not available}"
-DEVO_RUNTIME_DIR="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/devo"
-DEVO_SESSION_DIR="$DEVO_RUNTIME_DIR/$SESSION_NAME"
-if ! tmux has-session -t "=$SESSION_NAME" 2>/dev/null; then
-  if [ -L "$DEVO_SESSION_DIR" ]; then
-    echo "refusing to use symbolic link: $DEVO_SESSION_DIR" >&2
-    exit 1
-  fi
-  if [ -e "$DEVO_SESSION_DIR" ] && [ ! -O "$DEVO_SESSION_DIR" ]; then
-    echo "refusing to use directory owned by another user: $DEVO_SESSION_DIR" >&2
-    exit 1
-  fi
-  rm -rf "$DEVO_SESSION_DIR"
+DEVO_SESSION_KEY="$(printf '%s' "$SESSION_NAME" | od -A n -t x1 -v | tr -d '[:space:]')"
+if [ -z "$DEVO_SESSION_KEY" ]; then
+  echo "devo: the session name is empty" >&2
+  exit 1
 fi
-tmux new-session -d -s "$SESSION_NAME"
+DEVO_EXISTING_SESSION_ID="$(tmux list-sessions -F '#{session_id}	#{@devo_session_key}	#{session_name}' 2>/dev/null | DEVO_SESSION_NAME="$SESSION_NAME" awk -F '\t' -v key="$DEVO_SESSION_KEY" '$2 "" == key "" || $3 "" == ENVIRON["DEVO_SESSION_NAME"] "" { print $1; exit }' || true)"
+if [ -n "$DEVO_EXISTING_SESSION_ID" ]; then
+  echo "devo: tmux session already exists: $SESSION_NAME" >&2
+  exit 1
+fi
+if [ "${#DEVO_SESSION_KEY}" -gt 255 ]; then
+  echo "devo: the session name is longer than 127 bytes, the limit for its directory name: $SESSION_NAME" >&2
+  exit 1
+fi
+DEVO_RUNTIME_DIR="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/devo"
+DEVO_SESSION_DIR="$DEVO_RUNTIME_DIR/$DEVO_SESSION_KEY"
+if [ -L "$DEVO_SESSION_DIR" ]; then
+  echo "refusing to use symbolic link: $DEVO_SESSION_DIR" >&2
+  exit 1
+fi
+if [ -e "$DEVO_SESSION_DIR" ] && [ ! -O "$DEVO_SESSION_DIR" ]; then
+  echo "refusing to use directory owned by another user: $DEVO_SESSION_DIR" >&2
+  exit 1
+fi
+rm -rf "$DEVO_SESSION_DIR"
+DEVO_SESSION_ID="$(tmux new-session -d -s "$SESSION_NAME" -P -F '#{session_id}')"
+tmux set-option -t "$DEVO_SESSION_ID" @devo_session_key "$DEVO_SESSION_KEY"
 if [ -L "$DEVO_RUNTIME_DIR" ]; then
   echo "refusing to use symbolic link: $DEVO_RUNTIME_DIR" >&2
   exit 1
@@ -67,7 +80,7 @@ rm -rf "$DEVO_SESSION_DIR"
 __DEVO_HOOK__
 chmod +x "$DEVO_SESSION_CLEANUP_SCRIPT"
 tmux set-hook -g "session-closed[$DEVO_HOOK_INDEX]" "run-shell '$DEVO_SESSION_CLEANUP_SCRIPT #{hook_session_name} $SESSION_NAME'"
-ROOT_PANE="$(tmux list-panes -t "=$SESSION_NAME" -F '#{pane_id}' | head -n1)"
+ROOT_PANE="$(tmux list-panes -t "$DEVO_SESSION_ID" -F '#{pane_id}' | head -n1)"
 PANE_BACKEND="$ROOT_PANE"
 tmux select-pane -t "${PANE_BACKEND}" -T 'backend'
 tmux set-option -p -t "${PANE_BACKEND}" @devo_task_id 'backend'

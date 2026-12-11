@@ -444,7 +444,7 @@ fn start_session(params: &Params) -> Result<Value> {
     let attach = params.flag("attach");
     let attach_or_create = params.flag("attach-or-create");
     let session_name = resolve_session_name(&cfg, session.clone()).map_err(Failure::target)?;
-    let created = !(attach_or_create && tmux_session_exists(&session_name)?);
+    let created = !(attach_or_create && find_tmux_session(&session_name)?.is_some());
     let opts = RunOptions::new(
         session,
         attach,
@@ -501,15 +501,15 @@ fn stop_session(params: &Params) -> Result<Value> {
     let cfg = params.config()?;
     let session_name =
         resolve_session_name(&cfg, params.session_name()?).map_err(Failure::target)?;
-    if !tmux_session_exists(&session_name)? {
+    let Some(session_id) = find_tmux_session(&session_name)? else {
         return Err(Failure::Target(format!(
             "tmux session `{session_name}` does not exist"
         )));
-    }
+    };
     let output = Process::new("tmux")
         .arg("kill-session")
         .arg("-t")
-        .arg(format!("={session_name}"))
+        .arg(&session_id)
         .output()
         .map_err(|error| Failure::Other(format!("failed to run tmux kill-session: {error}")))?;
     if !output.status.success() {
@@ -817,6 +817,27 @@ fn topo_sort(cfg: &Config) -> anyhow::Result<Vec<Task>> {
     Ok(out)
 }
 
+const SESSION_KEY_LINES: &[&str] = &[
+    "DEVO_SESSION_KEY=\"$(printf '%s' \"$SESSION_NAME\" | od -A n -t x1 -v | tr -d '[:space:]')\"",
+    "if [ -z \"$DEVO_SESSION_KEY\" ]; then",
+    "  echo \"devo: the session name is empty\" >&2",
+    "  exit 1",
+    "fi",
+];
+
+/// A session directory name is the session key; it has to fit in one path
+/// component (255 bytes), so the session name is at most 127 bytes.
+const SESSION_KEY_LENGTH_LINES: &[&str] = &[
+    "if [ \"${#DEVO_SESSION_KEY}\" -gt 255 ]; then",
+    "  echo \"devo: the session name is longer than 127 bytes, the limit for its directory name: $SESSION_NAME\" >&2",
+    "  exit 1",
+    "fi",
+];
+
+fn push_lines(lines: &mut Vec<String>, block: &[&str]) {
+    lines.extend(block.iter().map(|line| (*line).to_owned()));
+}
+
 fn generate_script(
     cfg: &Config,
     opts: &RunOptions,
@@ -843,34 +864,47 @@ fn generate_script(
     let use_inherit_env = !inherit_env_names.is_empty();
     let needs_session_dir = use_inherit_env || cfg.hook_session_closed.is_some();
 
+    push_lines(&mut lines, SESSION_KEY_LINES);
+    lines.push(format!(
+        "DEVO_EXISTING_SESSION_ID=\"$(tmux list-sessions -F '{SESSION_LIST_FORMAT}' 2>/dev/null | DEVO_SESSION_NAME=\"$SESSION_NAME\" awk -F '\\t' -v key=\"$DEVO_SESSION_KEY\" '$2 \"\" == key \"\" || $3 \"\" == ENVIRON[\"DEVO_SESSION_NAME\"] \"\" {{ print $1; exit }}' || true)\""
+    ));
+    lines.push("if [ -n \"$DEVO_EXISTING_SESSION_ID\" ]; then".to_string());
     if opts.attach_or_create {
-        lines.push("if tmux has-session -t \"=$SESSION_NAME\" 2>/dev/null; then".to_string());
-        lines.push("  exec tmux attach-session -t \"=$SESSION_NAME\"".to_string());
-        lines.push("fi".to_string());
+        lines.push("  exec tmux attach-session -t \"$DEVO_EXISTING_SESSION_ID\"".to_string());
+    } else {
+        lines.push("  echo \"devo: tmux session already exists: $SESSION_NAME\" >&2".to_string());
+        lines.push("  exit 1".to_string());
     }
+    lines.push("fi".to_string());
 
     if needs_session_dir {
+        push_lines(&mut lines, SESSION_KEY_LENGTH_LINES);
         lines.push("DEVO_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/devo\"".to_string());
-        lines.push("DEVO_SESSION_DIR=\"$DEVO_RUNTIME_DIR/$SESSION_NAME\"".to_string());
-        lines.push("if ! tmux has-session -t \"=$SESSION_NAME\" 2>/dev/null; then".to_string());
-        lines.push("  if [ -L \"$DEVO_SESSION_DIR\" ]; then".to_string());
-        lines.push("    echo \"refusing to use symbolic link: $DEVO_SESSION_DIR\" >&2".to_string());
-        lines.push("    exit 1".to_string());
-        lines.push("  fi".to_string());
+        lines.push("DEVO_SESSION_DIR=\"$DEVO_RUNTIME_DIR/$DEVO_SESSION_KEY\"".to_string());
+        lines.push("if [ -L \"$DEVO_SESSION_DIR\" ]; then".to_string());
+        lines.push("  echo \"refusing to use symbolic link: $DEVO_SESSION_DIR\" >&2".to_string());
+        lines.push("  exit 1".to_string());
+        lines.push("fi".to_string());
         lines.push(
-            "  if [ -e \"$DEVO_SESSION_DIR\" ] && [ ! -O \"$DEVO_SESSION_DIR\" ]; then".to_string(),
+            "if [ -e \"$DEVO_SESSION_DIR\" ] && [ ! -O \"$DEVO_SESSION_DIR\" ]; then".to_string(),
         );
         lines.push(
-            "    echo \"refusing to use directory owned by another user: $DEVO_SESSION_DIR\" >&2"
+            "  echo \"refusing to use directory owned by another user: $DEVO_SESSION_DIR\" >&2"
                 .to_string(),
         );
-        lines.push("    exit 1".to_string());
-        lines.push("  fi".to_string());
-        lines.push("  rm -rf \"$DEVO_SESSION_DIR\"".to_string());
+        lines.push("  exit 1".to_string());
         lines.push("fi".to_string());
+        lines.push("rm -rf \"$DEVO_SESSION_DIR\"".to_string());
     }
 
-    lines.push("tmux new-session -d -s \"$SESSION_NAME\"".to_string());
+    lines.push(
+        "DEVO_SESSION_ID=\"$(tmux new-session -d -s \"$SESSION_NAME\" -P -F '#{session_id}')\""
+            .to_string(),
+    );
+    lines.push(
+        "tmux set-option -t \"$DEVO_SESSION_ID\" @devo_session_key \"$DEVO_SESSION_KEY\""
+            .to_string(),
+    );
 
     if needs_session_dir {
         lines.push("if [ -L \"$DEVO_RUNTIME_DIR\" ]; then".to_string());
@@ -963,7 +997,7 @@ fn generate_script(
     }
 
     lines.push(
-        "ROOT_PANE=\"$(tmux list-panes -t \"=$SESSION_NAME\" -F '#{pane_id}' | head -n1)\""
+        "ROOT_PANE=\"$(tmux list-panes -t \"$DEVO_SESSION_ID\" -F '#{pane_id}' | head -n1)\""
             .to_string(),
     );
 
@@ -1050,7 +1084,7 @@ fn generate_script(
     }
 
     if opts.attach || opts.attach_or_create {
-        lines.push("tmux attach-session -t \"=$SESSION_NAME\"".to_string());
+        lines.push("tmux attach-session -t \"$DEVO_SESSION_ID\"".to_string());
     }
 
     lines.push(String::new());
@@ -1068,19 +1102,19 @@ fn session_status(cfg: &Config, session: Option<String>) -> Result<DescribeSessi
         })
         .collect();
 
-    if !tmux_session_exists(&session_name)? {
+    let Some(session_id) = find_tmux_session(&session_name)? else {
         return Ok(DescribeSessionOutput {
             session_name,
             exists: false,
             tasks,
             panes: Vec::new(),
         });
-    }
+    };
 
     let output = Process::new("tmux")
         .arg("list-panes")
         .arg("-t")
-        .arg(format!("={session_name}"))
+        .arg(&session_id)
         .arg("-F")
         .arg("#{pane_id}\t#{pane_index}\t#{@devo_task_id}\t#{pane_title}\t#{pane_active}\t#{pane_current_command}\t#{pane_current_path}")
         .output()
@@ -1116,15 +1150,51 @@ fn session_status(cfg: &Config, session: Option<String>) -> Result<DescribeSessi
     })
 }
 
-fn tmux_session_exists(session: &str) -> Result<bool> {
-    let status = Process::new("tmux")
-        .arg("has-session")
-        .arg("-t")
-        .arg(format!("={session}"))
+/// tmux format that `find_tmux_session` and the generated script read to find a session.
+const SESSION_LIST_FORMAT: &str = "#{session_id}\t#{@devo_session_key}\t#{session_name}";
+
+/// The session key: lowercase hex of the session name's bytes. It names the
+/// session directory and is stored in the session option `@devo_session_key`.
+fn session_key(session_name: &str) -> String {
+    session_name
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Returns the id of the session whose `@devo_session_key` is the key of
+/// `session_name`, or else the id of the session named exactly `session_name`.
+fn find_tmux_session(session_name: &str) -> Result<Option<String>> {
+    let output = Process::new("tmux")
+        .arg("list-sessions")
+        .arg("-F")
+        .arg(SESSION_LIST_FORMAT)
         .stderr(Stdio::null())
-        .status()
-        .map_err(|error| Failure::Other(format!("failed to run tmux has-session: {error}")))?;
-    Ok(status.success())
+        .output()
+        .map_err(|error| Failure::Other(format!("failed to run tmux list-sessions: {error}")))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(match_tmux_session(
+        &String::from_utf8_lossy(&output.stdout),
+        session_name,
+    ))
+}
+
+fn match_tmux_session(list: &str, session_name: &str) -> Option<String> {
+    let key = session_key(session_name);
+    let sessions: Vec<(&str, &str, &str)> = list
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            Some((fields.next()?, fields.next()?, fields.next()?))
+        })
+        .collect();
+    sessions
+        .iter()
+        .find(|(_, session_key, _)| *session_key == key)
+        .or_else(|| sessions.iter().find(|(_, _, name)| *name == session_name))
+        .map(|(id, _, _)| (*id).to_owned())
 }
 
 fn resolve_session_name(cfg: &Config, override_session: Option<String>) -> anyhow::Result<String> {
@@ -1749,11 +1819,7 @@ mod tests {
         fs::create_dir_all(&runtime_dir).expect("create runtime dir");
 
         let stub_tmux = bin_dir.join("tmux");
-        fs::write(
-            &stub_tmux,
-            "#!/usr/bin/env bash\ncase \"${1:-}\" in\n  list-panes|split-window) echo '%0' ;;\nesac\nexit 0\n",
-        )
-        .expect("write stub tmux");
+        fs::write(&stub_tmux, STUB_TMUX).expect("write stub tmux");
         fs::set_permissions(&stub_tmux, fs::Permissions::from_mode(0o755))
             .expect("chmod stub tmux");
 
@@ -1796,8 +1862,7 @@ mod tests {
         let script = generate_script(&cfg, &run_opts(), None).expect("script");
 
         assert!(script.contains("${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/devo"));
-        assert!(script.contains("DEVO_SESSION_DIR=\"$DEVO_RUNTIME_DIR/$SESSION_NAME\""));
-        assert!(script.contains("if ! tmux has-session -t \"=$SESSION_NAME\" 2>/dev/null; then"));
+        assert!(script.contains("DEVO_SESSION_DIR=\"$DEVO_RUNTIME_DIR/$DEVO_SESSION_KEY\""));
         assert!(script.contains("[ -L \"$DEVO_SESSION_DIR\" ]"));
         assert!(script.contains("[ ! -O \"$DEVO_SESSION_DIR\" ]"));
         assert!(script.contains("chmod 700 \"$DEVO_SESSION_DIR\""));
@@ -2062,5 +2127,239 @@ mod tests {
 
         let valid_cfg = single_task_config(Vec::new());
         assert!(validate_config(&valid_cfg).is_ok());
+    }
+
+    /// Stub `tmux` for running generated scripts: it appends each call to
+    /// `$DEVO_STUB_LOG`, prints ids for the commands whose output the script
+    /// reads, and reports that no session exists.
+    const STUB_TMUX: &str = "#!/usr/bin/env bash\nif [ -n \"${DEVO_STUB_LOG:-}\" ]; then printf '%s\\n' \"$*\" >> \"$DEVO_STUB_LOG\"; fi\ncase \"${1:-}\" in\n  new-session) echo '$0' ;;\n  list-panes|split-window) echo '%0' ;;\n  list-sessions) exit 1 ;;\nesac\nexit 0\n";
+
+    struct StubRun {
+        root: PathBuf,
+    }
+
+    impl StubRun {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+            let root = std::env::temp_dir().join(format!(
+                "devo-test-stub-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("bin")).expect("create stub bin dir");
+            fs::create_dir_all(root.join("runtime")).expect("create runtime dir");
+            let stub = root.join("bin/tmux");
+            fs::write(&stub, STUB_TMUX).expect("write stub tmux");
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod stub tmux");
+            Self { root }
+        }
+
+        fn runtime_dir(&self) -> PathBuf {
+            self.root.join("runtime")
+        }
+
+        /// Runs `script` like `start-session` does, with `XDG_RUNTIME_DIR`
+        /// set to the runtime directory unless `envs` overrides it.
+        fn run(&self, script: &str, envs: &[(&str, &Path)]) -> std::process::Output {
+            let script_path = self.root.join("session.sh");
+            fs::write(&script_path, script).expect("write script");
+            let path_env = format!(
+                "{}:{}",
+                self.root.join("bin").display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let mut command = Process::new("/usr/bin/env");
+            command
+                .args(["bash", "-eux", "-o", "pipefail", "-o", "posix"])
+                .arg(&script_path)
+                .env("PATH", path_env)
+                .env("XDG_RUNTIME_DIR", self.runtime_dir())
+                .env("DEVO_STUB_LOG", self.root.join("tmux-calls.log"))
+                .env_remove("TMUX");
+            for (name, value) in envs {
+                command.env(name, value);
+            }
+            command.output().expect("run generated script")
+        }
+
+        fn tmux_calls(&self) -> String {
+            fs::read_to_string(self.root.join("tmux-calls.log")).unwrap_or_default()
+        }
+    }
+
+    impl Drop for StubRun {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn named_session_script(session: &str, hook_session_closed: Option<&str>) -> String {
+        let mut cfg = single_task_config(vec!["DEVO_TEST_STUB_ENV".to_string()]);
+        cfg.hook_session_closed = hook_session_closed.map(str::to_owned);
+        let opts = RunOptions::new(Some(session.to_owned()), false, false, false);
+        generate_script(&cfg, &opts, None).expect("script")
+    }
+
+    #[test]
+    fn session_key_is_lowercase_hex_of_the_name_bytes() {
+        assert_eq!(session_key("ab"), "6162");
+        assert_eq!(session_key("../x"), "2e2e2f78");
+        assert_eq!(session_key("日"), "e697a5");
+    }
+
+    #[test]
+    fn script_session_key_matches_rust_session_key() {
+        let names = [
+            "devo",
+            "my app",
+            "it's",
+            "say \"hi\"",
+            "feature/x",
+            "../x",
+            "..",
+            "$HOME",
+            "back\\slash",
+            "日本語",
+            "tab\there",
+            "-n",
+        ];
+        for name in names {
+            let output = Process::new("/usr/bin/env")
+                .args([
+                    "bash",
+                    "-c",
+                    "printf '%s' \"$1\" | od -A n -t x1 -v | tr -d '[:space:]'",
+                    "devo-test",
+                    name,
+                ])
+                .output()
+                .expect("run od");
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8(output.stdout).expect("utf8"),
+                session_key(name),
+                "key mismatch for {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn script_computes_the_session_key_with_the_same_pipeline() {
+        let script = named_session_script("devo", None);
+        assert!(script.contains(
+            "DEVO_SESSION_KEY=\"$(printf '%s' \"$SESSION_NAME\" | od -A n -t x1 -v | tr -d '[:space:]')\""
+        ));
+    }
+
+    #[test]
+    fn session_directory_is_named_by_the_session_key() {
+        let script = named_session_script("feature/x", None);
+        assert!(script.contains("DEVO_SESSION_DIR=\"$DEVO_RUNTIME_DIR/$DEVO_SESSION_KEY\""));
+        assert!(!script.contains("$DEVO_RUNTIME_DIR/$SESSION_NAME"));
+
+        let stub = StubRun::new();
+        let output = stub.run(&script, &[]);
+        assert!(
+            output.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let entries: Vec<String> = fs::read_dir(stub.runtime_dir().join("devo"))
+            .expect("read devo dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(entries, vec![session_key("feature/x")]);
+    }
+
+    #[test]
+    fn session_directory_stays_inside_the_parent_for_any_name() {
+        let stub = StubRun::new();
+        let sibling = stub.runtime_dir().join("victim");
+        fs::create_dir_all(&sibling).expect("create sibling dir");
+        fs::write(sibling.join("marker"), "keep").expect("write marker");
+
+        let output = stub.run(&named_session_script("../victim", None), &[]);
+
+        assert!(
+            output.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(sibling.join("marker").exists());
+        assert!(stub
+            .runtime_dir()
+            .join("devo")
+            .join(session_key("../victim"))
+            .is_dir());
+    }
+
+    #[test]
+    fn session_name_too_long_for_a_directory_name_is_refused_before_anything_is_created() {
+        let stub = StubRun::new();
+        let output = stub.run(&named_session_script(&"a".repeat(128), None), &[]);
+
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("longer than 127 bytes"));
+        assert!(!stub.tmux_calls().contains("new-session"));
+        assert!(!stub.runtime_dir().join("devo").exists());
+
+        let output = stub.run(&named_session_script(&"a".repeat(127), None), &[]);
+        assert!(
+            output.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn empty_session_name_is_refused_before_anything_is_created() {
+        with_env("DEVO_TEST_EMPTY_SESSION", None, || {
+            let mut cfg = single_task_config(vec!["DEVO_TEST_STUB_ENV".to_string()]);
+            cfg.session = Some("${DEVO_TEST_EMPTY_SESSION:-}".to_string());
+            let script = generate_script(&cfg, &run_opts(), None).expect("script");
+
+            let stub = StubRun::new();
+            let output = stub.run(&script, &[]);
+
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("session name is empty"));
+            assert!(!stub.tmux_calls().contains("new-session"));
+            assert!(!stub.runtime_dir().join("devo").exists());
+        });
+    }
+
+    #[test]
+    fn script_targets_the_session_by_id() {
+        let mut cfg = single_task_config(Vec::new());
+        cfg.session = Some("a.b:c".to_string());
+        let opts = RunOptions::new(None, true, false, false);
+        let script = generate_script(&cfg, &opts, None).expect("script");
+        assert!(script.contains(
+            "DEVO_SESSION_ID=\"$(tmux new-session -d -s \"$SESSION_NAME\" -P -F '#{session_id}')\""
+        ));
+        assert!(script.contains("tmux list-panes -t \"$DEVO_SESSION_ID\""));
+        assert!(script.contains("tmux attach-session -t \"$DEVO_SESSION_ID\""));
+        assert!(!script.contains("=$SESSION_NAME"));
+    }
+
+    #[test]
+    fn session_lookup_prefers_the_session_key_and_falls_back_to_the_exact_name() {
+        let list = "$1\t\tdevo\n$2\t612e623a63\tother\n$3\t\ta.b\n";
+        assert_eq!(match_tmux_session(list, "a.b:c").as_deref(), Some("$2"));
+        assert_eq!(match_tmux_session(list, "devo").as_deref(), Some("$1"));
+        assert_eq!(match_tmux_session(list, "a.b").as_deref(), Some("$3"));
+        assert_eq!(match_tmux_session(list, "a"), None);
+        assert_eq!(match_tmux_session(list, "dev"), None);
+        assert_eq!(match_tmux_session("", "devo"), None);
     }
 }

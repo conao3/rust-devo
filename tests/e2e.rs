@@ -23,6 +23,13 @@ fn find_real_tmux() -> PathBuf {
     panic!("tmux executable not found in PATH; e2e tests require tmux");
 }
 
+fn session_key(session_name: &str) -> String {
+    session_name
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -184,7 +191,10 @@ tasks:
         String::from_utf8_lossy(&start.stderr)
     );
 
-    let session_dir = harness.runtime_dir().join("devo").join(session_name);
+    let session_dir = harness
+        .runtime_dir()
+        .join("devo")
+        .join(session_key(session_name));
     assert!(
         session_dir.is_dir(),
         "expected runtime session dir {} to exist after start-session",
