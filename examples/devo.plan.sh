@@ -37,6 +37,7 @@ rm -rf "$DEVO_SESSION_DIR"
 DEVO_SESSION_ID="$(tmux new-session -d -s "$SESSION_NAME" -P -F '#{session_id}')"
 tmux set-option -t "$DEVO_SESSION_ID" @devo_session_key "$DEVO_SESSION_KEY"
 mkdir -m 700 "$DEVO_SESSION_DIR"
+trap 'rm -rf -- "$DEVO_SESSION_DIR"' EXIT
 {
   set +x
   DEVO_ENV_SNAPSHOT="$DEVO_SESSION_DIR/env.sh"
@@ -75,6 +76,7 @@ chmod +x "$DEVO_SESSION_CLEANUP_SCRIPT"
 DEVO_HOOK_COMMAND="'$(printf '%s' "$DEVO_SESSION_CLEANUP_SCRIPT" | sed -e "s/'/'\\\\''/g" -e 's/#/##/g')' '#{hook_session}'"
 DEVO_HOOK_COMMAND="run-shell '$(printf '%s' "$DEVO_HOOK_COMMAND" | sed "s/'/'\\\\''/g")'"
 tmux set-hook -g "session-closed[$DEVO_HOOK_INDEX]" "$DEVO_HOOK_COMMAND"
+trap - EXIT
 ROOT_PANE="$(tmux list-panes -t "$DEVO_SESSION_ID" -F '#{pane_id}' | head -n1)"
 PANE_BACKEND="$ROOT_PANE"
 tmux select-pane -t "${PANE_BACKEND}" -T 'backend'

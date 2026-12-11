@@ -892,6 +892,7 @@ const CLEANUP_HOOK_LINES: &[&str] = &[
     r#"DEVO_HOOK_COMMAND="'$(printf '%s' "$DEVO_SESSION_CLEANUP_SCRIPT" | sed -e "s/'/'\\\\''/g" -e 's/#/##/g')' '#{hook_session}'""#,
     r#"DEVO_HOOK_COMMAND="run-shell '$(printf '%s' "$DEVO_HOOK_COMMAND" | sed "s/'/'\\\\''/g")'""#,
     r#"tmux set-hook -g "session-closed[$DEVO_HOOK_INDEX]" "$DEVO_HOOK_COMMAND""#,
+    "trap - EXIT",
 ];
 
 fn push_lines(lines: &mut Vec<String>, block: &[&str]) {
@@ -953,6 +954,7 @@ fn generate_script(
 
     if needs_session_dir {
         lines.push("mkdir -m 700 \"$DEVO_SESSION_DIR\"".to_string());
+        lines.push("trap 'rm -rf -- \"$DEVO_SESSION_DIR\"' EXIT".to_string());
     }
 
     if use_inherit_env {
@@ -2193,9 +2195,10 @@ mod tests {
     }
 
     /// Stub `tmux` for running generated scripts: it appends each call to
-    /// `$DEVO_STUB_LOG`, prints ids for the commands whose output the script
-    /// reads, and reports that no session exists.
-    const STUB_TMUX: &str = "#!/usr/bin/env bash\nif [ -n \"${DEVO_STUB_LOG:-}\" ]; then printf '%s\\n' \"$*\" >> \"$DEVO_STUB_LOG\"; fi\ncase \"${1:-}\" in\n  new-session) echo '$0' ;;\n  list-panes|split-window) echo '%0' ;;\n  list-sessions) exit 1 ;;\nesac\nexit 0\n";
+    /// `$DEVO_STUB_LOG`, fails the command named by `$DEVO_STUB_FAIL`, prints
+    /// ids for the commands whose output the script reads, and reports that no
+    /// session exists.
+    const STUB_TMUX: &str = "#!/usr/bin/env bash\nif [ -n \"${DEVO_STUB_LOG:-}\" ]; then printf '%s\\n' \"$*\" >> \"$DEVO_STUB_LOG\"; fi\nif [ \"${1:-}\" = \"${DEVO_STUB_FAIL:-}\" ]; then exit 1; fi\ncase \"${1:-}\" in\n  new-session) echo '$0' ;;\n  list-panes|split-window) echo '%0' ;;\n  list-sessions) exit 1 ;;\nesac\nexit 0\n";
 
     struct StubRun {
         root: PathBuf,
@@ -2566,5 +2569,60 @@ mod tests {
             0o700
         );
         assert!(parent.join(session_key("devo")).join("env.sh").is_file());
+    }
+
+    #[test]
+    fn session_directory_is_removed_when_the_start_fails_before_the_hook_is_registered() {
+        let script = named_session_script("devo", Some("echo closed"));
+        let mkdir_pos = position(&script, "mkdir -m 700 \"$DEVO_SESSION_DIR\"");
+        let trap_pos = position(&script, "trap 'rm -rf -- \"$DEVO_SESSION_DIR\"' EXIT");
+        let snapshot_pos = position(&script, "DEVO_ENV_SNAPSHOT=");
+        let hook_pos = position(&script, "tmux set-hook -g ");
+        let untrap_pos = position(&script, "\ntrap - EXIT\n");
+        assert!(mkdir_pos < trap_pos);
+        assert!(trap_pos < snapshot_pos);
+        assert!(hook_pos < untrap_pos);
+
+        let stub = StubRun::new();
+        let output = stub.run(&script, |command| {
+            command
+                .env("DEVO_STUB_FAIL", "set-hook")
+                .env("DEVO_TEST_STUB_ENV", "value");
+        });
+        assert!(!output.status.success());
+        assert!(stub.tmux_calls().contains("set-hook -g session-closed["));
+        assert_eq!(
+            entries_of(&stub.runtime_dir().join("devo")),
+            Vec::<String>::new()
+        );
+
+        let stub = StubRun::new();
+        let output = stub.run(&script, |command| {
+            command.env("DEVO_TEST_STUB_ENV", "value");
+        });
+        assert!(
+            output.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stub
+            .runtime_dir()
+            .join("devo")
+            .join(session_key("devo"))
+            .join("env.sh")
+            .is_file());
+    }
+
+    fn entries_of(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
     }
 }
