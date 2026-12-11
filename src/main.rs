@@ -831,6 +831,7 @@ fn generate_script(
     ));
     let inherit_env_names = inherit_env_names(cfg, opts);
     let use_inherit_env = !inherit_env_names.is_empty();
+    let needs_session_dir = use_inherit_env || cfg.hook_session_closed.is_some();
 
     if opts.attach_or_create {
         lines.push("if tmux has-session -t \"=$SESSION_NAME\" 2>/dev/null; then".to_string());
@@ -838,22 +839,79 @@ fn generate_script(
         lines.push("fi".to_string());
     }
 
-    if use_inherit_env {
-        lines.push("DEVO_ENV_SNAPSHOT=\"$(mktemp)\"".to_string());
-        lines.push(": > \"$DEVO_ENV_SNAPSHOT\"".to_string());
-        lines.push("chmod 600 \"$DEVO_ENV_SNAPSHOT\"".to_string());
-        for name in &inherit_env_names {
-            lines.push(format!(
-                "printf 'export %s=%q\\n' '{}' \"${{{}-}}\" >> \"$DEVO_ENV_SNAPSHOT\"",
-                name, name
-            ));
-        }
+    if needs_session_dir {
+        lines.push("DEVO_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/devo\"".to_string());
+        lines.push("DEVO_SESSION_DIR=\"$DEVO_RUNTIME_DIR/$SESSION_NAME\"".to_string());
+        lines.push("if ! tmux has-session -t \"=$SESSION_NAME\" 2>/dev/null; then".to_string());
+        lines.push("  if [ -L \"$DEVO_SESSION_DIR\" ]; then".to_string());
+        lines.push("    echo \"refusing to use symbolic link: $DEVO_SESSION_DIR\" >&2".to_string());
+        lines.push("    exit 1".to_string());
+        lines.push("  fi".to_string());
+        lines.push(
+            "  if [ -e \"$DEVO_SESSION_DIR\" ] && [ ! -O \"$DEVO_SESSION_DIR\" ]; then".to_string(),
+        );
+        lines.push(
+            "    echo \"refusing to use directory owned by another user: $DEVO_SESSION_DIR\" >&2"
+                .to_string(),
+        );
+        lines.push("    exit 1".to_string());
+        lines.push("  fi".to_string());
+        lines.push("  rm -rf \"$DEVO_SESSION_DIR\"".to_string());
+        lines.push("fi".to_string());
     }
 
     lines.push("tmux new-session -d -s \"$SESSION_NAME\"".to_string());
 
-    if let Some(hook) = &cfg.hook_session_closed {
-        let normalized_hook = normalize_session_closed_hook(hook);
+    if needs_session_dir {
+        lines.push("if [ -L \"$DEVO_RUNTIME_DIR\" ]; then".to_string());
+        lines.push("  echo \"refusing to use symbolic link: $DEVO_RUNTIME_DIR\" >&2".to_string());
+        lines.push("  exit 1".to_string());
+        lines.push("fi".to_string());
+        lines.push(
+            "if [ -e \"$DEVO_RUNTIME_DIR\" ] && [ ! -O \"$DEVO_RUNTIME_DIR\" ]; then".to_string(),
+        );
+        lines.push(
+            "  echo \"refusing to use directory owned by another user: $DEVO_RUNTIME_DIR\" >&2"
+                .to_string(),
+        );
+        lines.push("  exit 1".to_string());
+        lines.push("fi".to_string());
+        lines.push("mkdir -p \"$DEVO_RUNTIME_DIR\"".to_string());
+        lines.push("chmod 700 \"$DEVO_RUNTIME_DIR\"".to_string());
+        lines.push("if [ -L \"$DEVO_SESSION_DIR\" ]; then".to_string());
+        lines.push("  echo \"refusing to use symbolic link: $DEVO_SESSION_DIR\" >&2".to_string());
+        lines.push("  exit 1".to_string());
+        lines.push("fi".to_string());
+        lines.push(
+            "if [ -e \"$DEVO_SESSION_DIR\" ] && [ ! -O \"$DEVO_SESSION_DIR\" ]; then".to_string(),
+        );
+        lines.push(
+            "  echo \"refusing to use directory owned by another user: $DEVO_SESSION_DIR\" >&2"
+                .to_string(),
+        );
+        lines.push("  exit 1".to_string());
+        lines.push("fi".to_string());
+        lines.push("mkdir -p \"$DEVO_SESSION_DIR\"".to_string());
+        lines.push("chmod 700 \"$DEVO_SESSION_DIR\"".to_string());
+    }
+
+    if use_inherit_env {
+        lines.push("{".to_string());
+        lines.push("  set +x".to_string());
+        lines.push("  DEVO_ENV_SNAPSHOT=\"$DEVO_SESSION_DIR/env.sh\"".to_string());
+        lines.push("  : > \"$DEVO_ENV_SNAPSHOT\"".to_string());
+        lines.push("  chmod 600 \"$DEVO_ENV_SNAPSHOT\"".to_string());
+        for name in &inherit_env_names {
+            lines.push(format!(
+                "  printf 'export %s=%q\\n' '{}' \"${{{}-}}\" >> \"$DEVO_ENV_SNAPSHOT\"",
+                name, name
+            ));
+        }
+        lines.push("  set -x".to_string());
+        lines.push("} 2>/dev/null".to_string());
+    }
+
+    if needs_session_dir {
         lines.push(
             "# tmux set-hook -t <session> session-closed may not fire due to tmux issue #4267"
                 .to_string(),
@@ -863,7 +921,10 @@ fn generate_script(
             "# Workaround: use a global session-closed hook and filter by #{hook_session_name}."
                 .to_string(),
         );
-        lines.push("DEVO_SESSION_CLEANUP_SCRIPT=\"$(mktemp)\"".to_string());
+        lines.push(
+            "DEVO_HOOK_INDEX=$(( $(printf '%s' \"$SESSION_NAME\" | cksum | cut -d' ' -f1) % 2147483647 ))".to_string(),
+        );
+        lines.push("DEVO_SESSION_CLEANUP_SCRIPT=\"$DEVO_SESSION_DIR/cleanup.sh\"".to_string());
         lines.push("cat > \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<__DEVO_HOOK__".to_string());
         lines.push("#!/usr/bin/env bash".to_string());
         lines.push("set -euo pipefail -o posix".to_string());
@@ -875,14 +936,16 @@ fn generate_script(
         lines.push("  exit 0".to_string());
         lines.push("fi".to_string());
         lines.push("export SESSION_NAME=\"\\$target_session_name\"".to_string());
-        for line in normalized_hook.lines() {
-            lines.push(line.to_string());
+        if let Some(hook) = &cfg.hook_session_closed {
+            let normalized_hook = normalize_session_closed_hook(hook);
+            for line in normalized_hook.lines() {
+                lines.push(line.to_string());
+            }
         }
+        lines.push("tmux set-hook -gu \"session-closed[$DEVO_HOOK_INDEX]\" || true".to_string());
+        lines.push("rm -rf \"$DEVO_SESSION_DIR\"".to_string());
         lines.push("__DEVO_HOOK__".to_string());
         lines.push("chmod +x \"$DEVO_SESSION_CLEANUP_SCRIPT\"".to_string());
-        lines.push(
-            "DEVO_HOOK_INDEX=$(( $(printf '%s' \"$SESSION_NAME\" | cksum | cut -d' ' -f1) % 2147483647 ))".to_string(),
-        );
         lines.push(
             "tmux set-hook -g \"session-closed[$DEVO_HOOK_INDEX]\" \"run-shell '$DEVO_SESSION_CLEANUP_SCRIPT #{hook_session_name} $SESSION_NAME'\""
                 .to_string(),
@@ -1593,5 +1656,165 @@ mod tests {
         assert!(
             !script.contains("tmux send-keys -t \"${PANE_APP}\" 'echo \"$SESSION_NAME\"' Enter")
         );
+    }
+
+    #[test]
+    fn env_snapshot_block_disables_xtrace() {
+        let cfg = single_task_config(vec!["DEVO_TEST_SECRET".to_string()]);
+        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+
+        let block_start = script
+            .find("{\n  set +x\n")
+            .expect("snapshot block should open with set +x");
+        let block_end = script[block_start..]
+            .find("\n  set -x\n} 2>/dev/null")
+            .map(|offset| block_start + offset)
+            .expect("snapshot block should close with set -x and 2>/dev/null");
+        let printf_pos = script
+            .find("printf 'export %s=%q\\n' 'DEVO_TEST_SECRET' \"${DEVO_TEST_SECRET-}\" >> \"$DEVO_ENV_SNAPSHOT\"")
+            .expect("snapshot printf line");
+        let snapshot_init_pos = script
+            .find(": > \"$DEVO_ENV_SNAPSHOT\"")
+            .expect("snapshot file creation");
+        assert!(block_start < snapshot_init_pos);
+        assert!(snapshot_init_pos < printf_pos);
+        assert!(printf_pos < block_end);
+    }
+
+    #[test]
+    fn env_snapshot_values_are_not_traced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique = format!(
+            "devo-test-trace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        let bin_dir = temp_dir.join("bin");
+        let runtime_dir = temp_dir.join("runtime");
+        fs::create_dir_all(&bin_dir).expect("create bin dir");
+        fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+
+        let stub_tmux = bin_dir.join("tmux");
+        fs::write(
+            &stub_tmux,
+            "#!/usr/bin/env bash\ncase \"${1:-}\" in\n  list-panes|split-window) echo '%0' ;;\nesac\nexit 0\n",
+        )
+        .expect("write stub tmux");
+        fs::set_permissions(&stub_tmux, fs::Permissions::from_mode(0o755))
+            .expect("chmod stub tmux");
+
+        let cfg = single_task_config(vec!["DEVO_TEST_SECRET".to_string()]);
+        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+        let script_path = temp_dir.join("session.sh");
+        fs::write(&script_path, &script).expect("write script");
+
+        let sentinel = "devo-sentinel-marker-9f3a7c2e";
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = Process::new("/usr/bin/env")
+            .args(["bash", "-eux", "-o", "pipefail", "-o", "posix"])
+            .arg(&script_path)
+            .env("PATH", path_env)
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .env("DEVO_TEST_SECRET", sentinel)
+            .output()
+            .expect("run generated script");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+
+        assert!(
+            output.status.success(),
+            "script failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stdout.contains(sentinel));
+        assert!(!stderr.contains(sentinel));
+    }
+
+    #[test]
+    fn session_dir_uses_runtime_dir_and_safety_checks() {
+        let cfg = single_task_config(vec!["APP_ROOT".to_string()]);
+        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+
+        assert!(script.contains("${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/devo"));
+        assert!(script.contains("DEVO_SESSION_DIR=\"$DEVO_RUNTIME_DIR/$SESSION_NAME\""));
+        assert!(script.contains("if ! tmux has-session -t \"=$SESSION_NAME\" 2>/dev/null; then"));
+        assert!(script.contains("[ -L \"$DEVO_SESSION_DIR\" ]"));
+        assert!(script.contains("[ ! -O \"$DEVO_SESSION_DIR\" ]"));
+        assert!(script.contains("chmod 700 \"$DEVO_SESSION_DIR\""));
+        assert!(!script.contains("mktemp"));
+    }
+
+    #[test]
+    fn hook_index_is_computed_before_cleanup_heredoc() {
+        let mut cfg = single_task_config(vec!["APP_ROOT".to_string()]);
+        cfg.hook_session_closed = Some("echo closed".to_string());
+        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+
+        let hook_index_pos = script
+            .find("DEVO_HOOK_INDEX=")
+            .expect("DEVO_HOOK_INDEX assignment");
+        let heredoc_pos = script
+            .find("cat > \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<__DEVO_HOOK__")
+            .expect("cleanup heredoc");
+        assert!(hook_index_pos < heredoc_pos);
+    }
+
+    #[test]
+    fn cleanup_hook_is_registered_for_inherit_env_without_hook_session_closed() {
+        let cfg = single_task_config(vec!["APP_ROOT".to_string()]);
+        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+
+        assert!(script.contains("tmux set-hook -g \"session-closed[$DEVO_HOOK_INDEX]\""));
+        let heredoc_start = script
+            .find("cat > \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<__DEVO_HOOK__")
+            .expect("cleanup heredoc");
+        let heredoc_end = script[heredoc_start..]
+            .find("\n__DEVO_HOOK__")
+            .map(|offset| heredoc_start + offset)
+            .expect("cleanup heredoc end");
+        let heredoc = &script[heredoc_start..heredoc_end];
+        let unhook_pos = heredoc
+            .find("tmux set-hook -gu \"session-closed[$DEVO_HOOK_INDEX]\"")
+            .expect("cleanup unhook");
+        let rm_pos = heredoc
+            .find("rm -rf \"$DEVO_SESSION_DIR\"")
+            .expect("cleanup rm -rf");
+        assert!(unhook_pos < rm_pos);
+    }
+
+    #[test]
+    fn cleanup_hook_runs_user_hook_before_unhook_and_dir_removal() {
+        let mut cfg = single_task_config(vec!["APP_ROOT".to_string()]);
+        cfg.hook_session_closed = Some("echo user-cleanup".to_string());
+        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+
+        let heredoc_start = script
+            .find("cat > \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<__DEVO_HOOK__")
+            .expect("cleanup heredoc");
+        let heredoc_end = script[heredoc_start..]
+            .find("\n__DEVO_HOOK__")
+            .map(|offset| heredoc_start + offset)
+            .expect("cleanup heredoc end");
+        let heredoc = &script[heredoc_start..heredoc_end];
+        let user_pos = heredoc.find("echo user-cleanup").expect("user hook");
+        let unhook_pos = heredoc
+            .find("tmux set-hook -gu \"session-closed[$DEVO_HOOK_INDEX]\"")
+            .expect("cleanup unhook");
+        let rm_pos = heredoc
+            .find("rm -rf \"$DEVO_SESSION_DIR\"")
+            .expect("cleanup rm -rf");
+        assert!(user_pos < unhook_pos);
+        assert!(unhook_pos < rm_pos);
     }
 }
