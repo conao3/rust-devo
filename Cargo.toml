@@ -5,6 +5,8 @@ edition = "2021"
 description = "Generate and run tmux workflows from a small YAML DSL"
 license = "Apache-2.0"
 repository = "https://github.com/conao3/rust-devo"
+readme = "README.md"
+keywords = ["tmux", "workflow", "yaml", "cli", "terminal"]
 
 [dependencies]
 anyhow = "1"
