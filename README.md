@@ -29,7 +29,7 @@ make run
 
 The default config file is `devo.yaml`. Main keys:
 
-- `session`: optional tmux session name; defaults to `SESSION_NAME`. Supports shell-style variable expansion: `$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR:+alt}`. The `default` / `alt` segments are themselves expanded (e.g. `rust-sa${SLUG:+-$SLUG}` becomes `rust-sa` when `SLUG` is empty, `rust-sa-foo` when `SLUG=foo`).
+- `session`: optional tmux session name; defaults to `SESSION_NAME`. Supports shell-style variable expansion: `$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR:+alt}`. The `default` / `alt` segments are themselves expanded (e.g. `rust-sa${SLUG:+-$SLUG}` becomes `rust-sa` when `SLUG` is empty, `rust-sa-foo` when `SLUG=foo`). `start-session`, `describe-session` and `stop-session` exit with `254` when `session` is omitted and `SESSION_NAME` is unset, or when the name resolves to an empty string (`generate-session-script` leaves resolution to the generated script).
 - `hook_session_closed`: `session-closed` hook command
 - `hook_session_started`: command run once in the outer shell after tmux panes and task commands are started, before attach
 - `inherit_env`: list of environment variable names to snapshot once and source before each pane command (`--inherit-all-env` of `session start-session` extends this to every variable of the launching process)
@@ -162,7 +162,7 @@ devo session stop-session --session-name my-worktree
 | `session describe-session` | `--file`, `--session-name` | `SessionName`, `Exists`, `Tasks[].TaskId`, `Tasks[].Pane`, `Panes[].PaneId`, `Panes[].PaneIndex`, `Panes[].TaskId`, `Panes[].Title`, `Panes[].Active`, `Panes[].CurrentCommand`, `Panes[].CurrentPath` |
 | `session stop-session` | `--file`, `--session-name` | `SessionName`, `Stopped` |
 
-`--file` defaults to `devo.yaml`. Booleans take `--flag` / `--no-flag`.
+`--file` defaults to `devo.yaml` and requires a `.yaml` or `.yml` extension (other extensions exit with `252` before the file is read). Booleans take `--flag` / `--no-flag`.
 A value starting with `file://` is read from that file (`file:///dev/stdin` reads standard input).
 
 Global options: `--output json|text|table` (default `json`), `--debug`, `--version`.
@@ -172,7 +172,7 @@ Exit codes: `0` success, `252` invalid command line or parameter, `254` failure 
 
 `generate-session-script` returns the generated shell script; `--output text` prints it as is. `start-session` runs the script with `bash` and then prints its result. Without `--attach`, the output of the script goes to stderr so that stdout carries only the result. With `--attach` or `--attach-or-create` the terminal is handed to tmux and the result is printed after you detach.
 
-`--session-name` overrides the `session` value from `devo.yaml`. This is intended for external tools that need to choose deterministic tmux session names per worktree or task.
+`--session-name` overrides the `session` value from `devo.yaml`. This is intended for external tools that need to choose deterministic tmux session names per worktree or task. An empty value (`--session-name ""`) exits with `252`.
 
 `--attach-or-create` attaches to an existing session when it exists (`Created` is `false`). If it does not exist, devo creates it from the config and attaches afterward.
 
