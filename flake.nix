@@ -20,7 +20,7 @@
         { system, ... }:
         let
           overlay = _: prev: {
-            devoRust = prev.rust-bin.stable."1.99.1".minimal;
+            devoRust = prev.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
           };
           pkgs = import inputs.nixpkgs {
             inherit system;
@@ -52,7 +52,6 @@
           devShells.default = pkgs.mkShell {
             packages = with pkgs; [
               devoRust
-              rustfmt
               tmux
             ];
           };
