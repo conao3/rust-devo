@@ -1824,7 +1824,7 @@ mod tests {
         fs::create_dir_all(&runtime_dir).expect("create runtime dir");
 
         let stub_tmux = bin_dir.join("tmux");
-        fs::write(&stub_tmux, STUB_TMUX).expect("write stub tmux");
+        fs::write(&stub_tmux, stub_tmux_script()).expect("write stub tmux");
         fs::set_permissions(&stub_tmux, fs::Permissions::from_mode(0o755))
             .expect("chmod stub tmux");
 
@@ -1839,8 +1839,8 @@ mod tests {
             bin_dir.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let output = Process::new("/usr/bin/env")
-            .args(["bash", "-eux", "-o", "pipefail", "-o", "posix"])
+        let output = Process::new("bash")
+            .args(["-eux", "-o", "pipefail", "-o", "posix"])
             .arg(&script_path)
             .env("PATH", path_env)
             .env("XDG_RUNTIME_DIR", &runtime_dir)
@@ -1968,7 +1968,8 @@ mod tests {
             stub.root.join("bin").display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        Process::new(&cleanup)
+        Process::new("bash")
+            .arg(&cleanup)
             .arg(hook_session)
             .env("PATH", path_env)
             .env("DEVO_STUB_LOG", stub.root.join("tmux-calls.log"))
@@ -2128,8 +2129,8 @@ mod tests {
 
             let rust_result = expand_env_vars(input);
 
-            let mut cmd = Process::new("/usr/bin/env");
-            cmd.args(["bash", "-c", &format!("printf %s \"{input}\"")]);
+            let mut cmd = Process::new("bash");
+            cmd.args(["-c", &format!("printf %s \"{input}\"")]);
             for (k, v) in *envs {
                 match v {
                     Some(val) => {
@@ -2198,7 +2199,19 @@ mod tests {
     /// `$DEVO_STUB_LOG`, fails the command named by `$DEVO_STUB_FAIL`, prints
     /// ids for the commands whose output the script reads, and lists the
     /// sessions in `$DEVO_STUB_SESSIONS` (no server when it is empty).
-    const STUB_TMUX: &str = "#!/usr/bin/env bash\nif [ -n \"${DEVO_STUB_LOG:-}\" ]; then printf '%s\\n' \"$*\" >> \"$DEVO_STUB_LOG\"; fi\nif [ \"${1:-}\" = \"${DEVO_STUB_FAIL:-}\" ]; then exit 1; fi\ncase \"${1:-}\" in\n  new-session) echo '$0' ;;\n  list-panes|split-window) echo '%0' ;;\n  list-sessions) if [ -n \"${DEVO_STUB_SESSIONS:-}\" ]; then printf '%s\\n' \"$DEVO_STUB_SESSIONS\"; else exit 1; fi ;;\nesac\nexit 0\n";
+    /// The stub tmux script, run by the bash found on PATH: a build sandbox has no /usr/bin/env.
+    fn stub_tmux_script() -> String {
+        let bash = std::env::var_os("PATH")
+            .and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join("bash"))
+                    .find(|candidate| candidate.is_file())
+            })
+            .expect("bash on PATH");
+        format!("#!{}\n{STUB_TMUX_BODY}", bash.display())
+    }
+
+    const STUB_TMUX_BODY: &str = "if [ -n \"${DEVO_STUB_LOG:-}\" ]; then printf '%s\\n' \"$*\" >> \"$DEVO_STUB_LOG\"; fi\nif [ \"${1:-}\" = \"${DEVO_STUB_FAIL:-}\" ]; then exit 1; fi\ncase \"${1:-}\" in\n  new-session) echo '$0' ;;\n  list-panes|split-window) echo '%0' ;;\n  list-sessions) if [ -n \"${DEVO_STUB_SESSIONS:-}\" ]; then printf '%s\\n' \"$DEVO_STUB_SESSIONS\"; else exit 1; fi ;;\nesac\nexit 0\n";
 
     struct StubRun {
         root: PathBuf,
@@ -2219,7 +2232,7 @@ mod tests {
             fs::create_dir_all(root.join("bin")).expect("create stub bin dir");
             fs::create_dir_all(root.join("runtime")).expect("create runtime dir");
             let stub = root.join("bin/tmux");
-            fs::write(&stub, STUB_TMUX).expect("write stub tmux");
+            fs::write(&stub, stub_tmux_script()).expect("write stub tmux");
             fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod stub tmux");
             Self { root }
         }
@@ -2238,9 +2251,9 @@ mod tests {
                 self.root.join("bin").display(),
                 std::env::var("PATH").unwrap_or_default()
             );
-            let mut command = Process::new("/usr/bin/env");
+            let mut command = Process::new("bash");
             command
-                .args(["bash", "-eux", "-o", "pipefail", "-o", "posix"])
+                .args(["-eux", "-o", "pipefail", "-o", "posix"])
                 .arg(&script_path)
                 .env("PATH", path_env)
                 .env("XDG_RUNTIME_DIR", self.runtime_dir())
@@ -2292,9 +2305,8 @@ mod tests {
             "-n",
         ];
         for name in names {
-            let output = Process::new("/usr/bin/env")
+            let output = Process::new("bash")
                 .args([
-                    "bash",
                     "-c",
                     "printf '%s' \"$1\" | od -A n -t x1 -v | tr -d '[:space:]'",
                     "devo-test",

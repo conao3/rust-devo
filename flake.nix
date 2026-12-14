@@ -47,6 +47,8 @@
             version = "0.1.0";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
+            # The e2e tests need a tmux server and /usr/bin/env, which the build sandbox lacks.
+            cargoTestFlags = [ "--bins" ];
           };
 
           devShells.default = pkgs.mkShell {
