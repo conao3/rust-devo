@@ -29,12 +29,12 @@ make run
 
 The default config file is `devo.yaml`. Main keys:
 
-- `session`: optional tmux session name; defaults to `SESSION_NAME`. Supports shell-style variable expansion: `$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR:+alt}`. The `default` / `alt` segments are themselves expanded (e.g. `rust-sa${SLUG:+-$SLUG}` becomes `rust-sa` when `SLUG` is empty, `rust-sa-foo` when `SLUG=foo`). `start-session`, `describe-session` and `stop-session` exit with `254` when `session` is omitted and `SESSION_NAME` is unset, or when the name resolves to an empty string (`generate-session-script` leaves resolution to the generated script).
+- `session`: optional tmux session name; defaults to `SESSION_NAME`. Supports these environment variable expansions: `$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR:+alt}`. The `default` / `alt` segments are themselves expanded (e.g. `rust-sa${SLUG:+-$SLUG}` becomes `rust-sa` when `SLUG` is empty, `rust-sa-foo` when `SLUG=foo`). Other text is literal; the template is not a shell command. `start-session`, `describe-session` and `stop-session` exit with `254` when `session` is omitted and `SESSION_NAME` is unset, or when the name resolves to an empty string (`generate-session-script` leaves resolution to the generated script).
 - `hook_session_closed`: `session-closed` hook command
 - `hook_session_started`: command run once in the outer shell after tmux panes and task commands are started, before attach
 - `inherit_env`: list of environment variable names to snapshot once and source before each pane command (`--inherit-all-env` of `session start-session` extends this to every variable of the launching process)
 - `tasks`: task definitions
-  - `id`: task id
+  - `id`: unique, nonblank task id without control characters
   - `pane`: optional; `root` / `right_of:<task-id>` / `down_of:<task-id>`
   - `cmd`: command(s) executed in that pane (`string` or `string[]`)
 - `focus`: optional task id to focus at the end
@@ -146,6 +146,7 @@ devo follows the AWS CLI grammar: `devo [global options] <command> <subcommand> 
 All parameters are named; there are no positional arguments.
 
 ```bash
+devo session validate-config --file devo.yaml --strict --output table
 devo session generate-session-script --file devo.yaml --output text
 devo session start-session --file devo.yaml
 devo session start-session --session-name my-worktree --file devo.yaml
@@ -157,6 +158,7 @@ devo session stop-session --session-name my-worktree
 
 | subcommand | parameters | output |
 |---|---|---|
+| `session validate-config` | `--file`, `--strict` | `Valid`, `Focus`, `Tasks[].TaskId`, `Tasks[].Pane` |
 | `session generate-session-script` | `--file`, `--session-name`, `--inherit-all-env` | `Script` |
 | `session start-session` | `--file`, `--session-name`, `--attach`, `--attach-or-create`, `--inherit-all-env` | `SessionName`, `Created`, `Attached` |
 | `session describe-session` | `--file`, `--session-name` | `SessionName`, `Exists`, `Tasks[].TaskId`, `Tasks[].Pane`, `Panes[].PaneId`, `Panes[].PaneIndex`, `Panes[].TaskId`, `Panes[].Title`, `Panes[].Active`, `Panes[].CurrentCommand`, `Panes[].CurrentPath` |
@@ -170,6 +172,8 @@ Global options: `--output json|text|table` (default `json`), `--debug`, `--versi
 
 Exit codes: `0` success, `252` invalid command line or parameter, `254` failure on the target side (config cannot be read or is invalid, the session does not exist or already exists, tmux or the session script fails), `255` any other failure.
 
+`validate-config` checks YAML, session-template syntax, and the pane graph, then lists tasks in execution order with their effective pane placements. It does not resolve environment variables, run hooks or pane commands, or contact tmux. Use `--strict` to catch unknown top-level or task keys such as a misspelled `pane`; otherwise unknown keys are ignored for compatibility.
+
 `generate-session-script` returns the generated shell script; `--output text` prints it as is. `start-session` runs the script with `bash` and then prints its result. Without `--attach`, the output of the script goes to stderr so that stdout carries only the result. With `--attach` or `--attach-or-create` the terminal is handed to tmux and the result is printed after you detach.
 
 `--session-name` overrides the `session` value from `devo.yaml`. This is intended for external tools that need to choose deterministic tmux session names per worktree or task. An empty value (`--session-name ""`) exits with `252`.
@@ -178,9 +182,9 @@ Exit codes: `0` success, `252` invalid command line or parameter, `254` failure 
 
 `--inherit-all-env` snapshots every environment variable of the process that runs devo and sources it before each pane command, the same way `inherit_env` does for the listed names. tmux panes otherwise start from the tmux server environment, so this is how a `nix develop -c devo session start-session` (or any wrapper that prepares `PATH` and friends) reaches the panes. Shell- and terminal-specific variables (`PWD`, `SHLVL`, `SHELL`, `TERM`, `TMUX`, `TMUX_PANE`, `HOME`, `USER`, `TMPDIR` and the other `nix develop` temp-dir variables, `DIRENV_*`, ...) stay with each pane.
 
-When `inherit_env`, `--inherit-all-env` or `hook_session_closed` is used, the session script keeps the environment snapshot (`env.sh`, mode 600) and the cleanup script of the session in a session directory, `$XDG_RUNTIME_DIR/devo/<key>/`, or `${TMPDIR:-/tmp}/devo-<uid>/<key>/` when `XDG_RUNTIME_DIR` is not set. `<key>` is the lowercase hex encoding of the session name's bytes, so the name is at most 127 bytes. Before it removes or writes anything and before it creates the tmux session, the script creates the parent directory with mode 700 when it is missing, and stops unless the parent is a directory owned by the current user and not a symbolic link. When the session closes, a global `session-closed` hook runs `hook_session_closed`, then unregisters itself and removes the session directory, whatever the exit status of `hook_session_closed`. A session directory left behind by a killed tmux server is removed on the next start of the same session name.
+When `inherit_env`, `--inherit-all-env` or `hook_session_closed` is used, the session script keeps the environment snapshot (`env.sh`, mode 600) and the cleanup script of the session in a session directory, `$XDG_RUNTIME_DIR/devo/<key>/`, or `${TMPDIR:-/tmp}/devo-<uid>/<key>/` when `XDG_RUNTIME_DIR` is not set. `<key>` is the lowercase hex encoding of the session name's bytes, so the name is at most 127 bytes. The script creates the parent with mode 700 when it is missing, and stops unless the parent is a directory owned by the current user and not a symbolic link. It replaces a stale per-session directory only after creating the new tmux session. When the session closes, a global `session-closed` hook runs `hook_session_closed`, then unregisters itself and removes the session directory, whatever the exit status of `hook_session_closed`. A session directory left behind by a killed tmux server is removed on the next start of the same session name.
 
-Devo stores the key in the session option `@devo_session_key` and finds a session by that key, or else by its exact name, so any session name, including one with spaces, quotes, `/`, `.`, `:` or backslashes, can be started, described and stopped.
+Devo stores the key in the session option `@devo_session_key` and uses that key to find its sessions. It falls back to the exact tmux name only for sessions with no Devo key. tmux changes dots and colons to underscores in displayed names. When that display name is already in use by a different session, Devo lets tmux choose a display name and continues to use the original logical name for start, describe and stop. Session names may include spaces, quotes, `/`, `.`, `:` or backslashes, but must not contain control characters.
 
 `describe-session` reports whether the tmux session exists (`Exists`; a missing session is not an error), the configured tasks, and the current tmux panes. Devo stores each task id in the pane-local tmux option `@devo_task_id` when creating panes, so external tools can correlate panes with tasks (`Panes[].TaskId`).
 

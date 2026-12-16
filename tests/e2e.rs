@@ -38,7 +38,7 @@ struct IsolatedTmux {
     root: PathBuf,
     runtime_dir: PathBuf,
     real_tmux: PathBuf,
-    socket: String,
+    socket: PathBuf,
     path_env: std::ffi::OsString,
 }
 
@@ -51,9 +51,9 @@ impl IsolatedTmux {
         let real_tmux = find_real_tmux();
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let socket = format!("devo-e2e-{pid}-{seq}-{test_name}");
-
-        let root = env::temp_dir().join(format!("devo-e2e-{pid}-{seq}-{test_name}"));
+        // Unix-domain socket paths must be short, especially on macOS.
+        let root = Path::new("/tmp").join(format!("devo-e2e-{pid}-{seq}-{test_name}"));
+        let socket = root.join("tmux.sock");
         let bin_dir = root.join("bin");
         let runtime_dir = root.join(runtime_dir_name);
         fs::create_dir_all(&bin_dir).expect("create wrapper bin dir");
@@ -64,9 +64,9 @@ impl IsolatedTmux {
             .to_str()
             .expect("tmux path must be valid UTF-8 for wrapper");
         let wrapper_script = format!(
-            "#!/usr/bin/env bash\nexec {} -L {} \"$@\"\n",
+            "#!/usr/bin/env bash\nexec {} -S {} \"$@\"\n",
             sh_single_quote(real_tmux_str),
-            sh_single_quote(&socket),
+            sh_single_quote(socket.to_str().expect("socket UTF-8")),
         );
         fs::write(&wrapper_path, wrapper_script).expect("write tmux wrapper");
         fs::set_permissions(&wrapper_path, fs::Permissions::from_mode(0o755))
@@ -80,20 +80,34 @@ impl IsolatedTmux {
 
         // Start the isolated server with exit-empty off so `show-hooks -g`
         // can inspect global hooks after the last session closes.
+        let bash = env::split_paths(&path_env)
+            .map(|path| path.join("bash"))
+            .find(|path| path.is_file())
+            .expect("bash on PATH");
+        let shell_command = format!(
+            "exec {} --noprofile --norc",
+            sh_single_quote(bash.to_str().expect("bash path UTF-8")),
+        );
         let init = Command::new(&real_tmux)
+            .args(["-f", "/dev/null", "-S"])
+            .arg(&socket)
             .args([
-                "-f",
-                "/dev/null",
-                "-L",
-                &socket,
                 "start-server",
                 ";",
                 "set-option",
                 "-s",
                 "exit-empty",
                 "off",
+                ";",
+                "set-option",
+                "-g",
+                "default-shell",
             ])
+            .arg(bash)
+            .args([";", "set-option", "-g", "default-command", &shell_command])
             .env("PATH", &path_env)
+            .env("TMUX_TMPDIR", &root)
+            .env_remove("BASH_ENV")
             .env_remove("TMUX")
             .output()
             .expect("start isolated tmux server");
@@ -116,14 +130,21 @@ impl IsolatedTmux {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_devo"));
         cmd.env("PATH", &self.path_env)
             .env("XDG_RUNTIME_DIR", &self.runtime_dir)
+            .env("TMUX_TMPDIR", &self.root)
+            .env("TMPDIR", &self.root)
+            .current_dir(&self.root)
+            .env_remove("BASH_ENV")
             .env_remove("TMUX");
         cmd
     }
 
     fn show_global_hooks(&self) -> String {
         let out = Command::new(&self.real_tmux)
-            .args(["-L", &self.socket, "show-hooks", "-g"])
+            .arg("-S")
+            .arg(&self.socket)
+            .args(["show-hooks", "-g"])
             .env("PATH", &self.path_env)
+            .env("TMUX_TMPDIR", &self.root)
             .env_remove("TMUX")
             .output()
             .expect("run tmux show-hooks -g");
@@ -147,8 +168,11 @@ impl IsolatedTmux {
 impl Drop for IsolatedTmux {
     fn drop(&mut self) {
         let _ = Command::new(&self.real_tmux)
-            .args(["-L", &self.socket, "kill-server"])
+            .arg("-S")
+            .arg(&self.socket)
+            .arg("kill-server")
             .env("PATH", &self.path_env)
+            .env("TMUX_TMPDIR", &self.root)
             .env_remove("TMUX")
             .output();
         let _ = fs::remove_dir_all(&self.root);
@@ -360,7 +384,6 @@ fn e2e_start_describe_stop_and_cleanup() {
 
     let config = format!(
         r#"session: {session_name}
-root: {}
 inherit_env:
   - DEVO_E2E_ENV
 hook_session_closed: "touch {}"
@@ -369,9 +392,8 @@ tasks:
     cmd: "echo alpha"
   - id: beta
     cmd: "echo beta"
-    right_of: alpha
+    pane: right_of:alpha
 "#,
-        sh_single_quote(harness.root().to_str().expect("root utf-8")),
         sh_single_quote(hook_marker.to_str().expect("marker utf-8")),
     );
     fs::write(&config_path, config).expect("write devo.yaml");
@@ -485,5 +507,125 @@ tasks:
             );
         }
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn e2e_normalized_worktree_names_remain_distinct() {
+    let harness = IsolatedTmux::new("slug");
+    let config_path = harness.root().join("devo.yaml");
+    fs::write(
+        &config_path,
+        "session: work-${SLUG:-main}\ninherit_env: [SLUG]\ntasks: [{id: app, cmd: ':'}]\n",
+    )
+    .unwrap();
+
+    for slug in ["feature.one", "feature_one"] {
+        let available = harness.describe(&config_path, &format!("work-{slug}"));
+        assert_eq!(available["Exists"], false, "found a different worktree");
+        let out = harness
+            .devo_cmd()
+            .args(["session", "start-session", "--file"])
+            .arg(&config_path)
+            .env("SLUG", slug)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", output_text(&out));
+    }
+
+    let first = harness.describe(&config_path, "work-feature.one");
+    let second = harness.describe(&config_path, "work-feature_one");
+    assert_eq!(first["Exists"], true);
+    assert_eq!(second["Exists"], true);
+    assert_ne!(first["Panes"][0]["PaneId"], second["Panes"][0]["PaneId"]);
+    assert!(harness
+        .runtime_dir()
+        .join("devo")
+        .join(session_key("work-feature.one"))
+        .is_dir());
+    assert!(harness
+        .runtime_dir()
+        .join("devo")
+        .join(session_key("work-feature_one"))
+        .is_dir());
+
+    let out = harness
+        .devo_cmd()
+        .args(["session", "stop-session", "--file"])
+        .arg(&config_path)
+        .env("SLUG", "feature_one")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", output_text(&out));
+    assert_eq!(
+        harness.describe(&config_path, "work-feature_one")["Exists"],
+        false
+    );
+    assert_eq!(
+        harness.describe(&config_path, "work-feature.one")["Exists"],
+        true
+    );
+}
+
+#[test]
+fn e2e_literal_snapshot_path_and_close_hook_reach_their_shells() {
+    let harness = IsolatedTmux::with_runtime_dir("literal", "runtime's #1 $dir \"quoted\"");
+    let config_path = harness.root().join("devo.yaml");
+    let hook = "cat > hook-result <<'PAYLOAD'\n__DEVO_HOOK__\n$literal \"quotes\"\nPAYLOAD";
+    let hook = format!(
+        "cd {}\n{hook}",
+        sh_single_quote(harness.root().to_str().unwrap())
+    );
+    fs::write(&config_path, format!(
+        "inherit_env: [DEVO_E2E_LITERAL]\nhook_session_closed: {}\ntasks:\n  - id: app\n    cmd: {}\n",
+        serde_json::to_string(&hook).unwrap(),
+        serde_json::to_string("printf '%s' \"$DEVO_E2E_LITERAL\" > pane-result").unwrap(),
+    )).unwrap();
+    let value = "text with 'quotes', $dollars and a backslash \\";
+    let out = harness
+        .devo_cmd()
+        .args(["session", "start-session", "--file"])
+        .arg(&config_path)
+        .args(["--session-name", "literal"])
+        .env("DEVO_E2E_LITERAL", value)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", output_text(&out));
+    let pane_result = harness.root().join("pane-result");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if fs::read_to_string(&pane_result).as_deref().ok() == Some(value) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pane output: {:?}",
+            fs::read_to_string(&pane_result)
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let out = harness
+        .devo_cmd()
+        .args(["session", "stop-session", "--file"])
+        .arg(&config_path)
+        .args(["--session-name", "literal"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", output_text(&out));
+    let hook_result = harness.root().join("hook-result");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if fs::read_to_string(&hook_result).as_deref().ok()
+            == Some("__DEVO_HOOK__\n$literal \"quotes\"\n")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "hook output: {:?}",
+            fs::read_to_string(&hook_result)
+        );
+        thread::sleep(Duration::from_millis(25));
     }
 }

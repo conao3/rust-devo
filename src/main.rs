@@ -1,10 +1,12 @@
 mod render;
+mod session_template;
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::os::fd::AsFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
 
@@ -12,6 +14,7 @@ use anyhow::{anyhow, bail, Context};
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use session_template::Template;
 
 #[derive(Debug)]
 enum Failure {
@@ -95,10 +98,26 @@ const INHERIT_ALL_ENV: Param = Param {
 
 const GROUPS: &[Group] = &[Group {
     name: "session",
-    about: "Generate, start, describe, and stop the tmux session defined by a devo config",
+    about: "Validate a devo config and generate, start, describe, or stop its tmux session",
 }];
 
 const OPERATIONS: &[Operation] = &[
+    Operation {
+        group: "session",
+        name: "validate-config",
+        about: "Validate YAML and show the planned pane order without running tmux or shell commands",
+        params: &[
+            FILE,
+            Param {
+                name: "strict",
+                kind: Kind::Flag,
+                required: false,
+                default: None,
+                help: "Reject unknown configuration keys in addition to structural errors",
+            },
+        ],
+        run: validate_config_command,
+    },
     Operation {
         group: "session",
         name: "generate-session-script",
@@ -177,7 +196,7 @@ impl Params {
     }
 
     fn config(&self) -> Result<Config> {
-        load_config(Path::new(self.text("file")?))
+        load_config_with_mode(Path::new(self.text("file")?), self.flag("strict"))
     }
 }
 
@@ -379,6 +398,14 @@ fn to_value<T: Serialize>(value: &T) -> Result<Value> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
+struct ValidateConfigOutput {
+    valid: bool,
+    focus: Option<String>,
+    tasks: Vec<TaskStatus>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
 struct GenerateSessionScriptOutput {
     script: String,
 }
@@ -426,6 +453,28 @@ struct StopSessionOutput {
     stopped: bool,
 }
 
+fn validate_config_command(params: &Params) -> Result<Value> {
+    let cfg = params.config()?;
+    let tasks = topo_sort(&cfg)
+        .and_then(|tasks| {
+            tasks
+                .iter()
+                .map(|task| {
+                    Ok(TaskStatus {
+                        task_id: task.id.clone(),
+                        pane: effective_pane_string(&cfg, task)?,
+                    })
+                })
+                .collect()
+        })
+        .map_err(Failure::target)?;
+    to_value(&ValidateConfigOutput {
+        valid: true,
+        focus: cfg.focus,
+        tasks,
+    })
+}
+
 fn generate_session_script(params: &Params) -> Result<Value> {
     let cfg = params.config()?;
     let opts = RunOptions::new(
@@ -434,7 +483,7 @@ fn generate_session_script(params: &Params) -> Result<Value> {
         false,
         params.flag("inherit-all-env"),
     );
-    let script = generate_script(&cfg, &opts, None).map_err(Failure::target)?;
+    let script = generate_script(&cfg, &opts).map_err(Failure::target)?;
     to_value(&GenerateSessionScriptOutput { script })
 }
 
@@ -443,17 +492,17 @@ fn start_session(params: &Params) -> Result<Value> {
     let session = params.session_name()?;
     let attach = params.flag("attach");
     let attach_or_create = params.flag("attach-or-create");
-    let session_name = resolve_session_name(&cfg, session.clone()).map_err(Failure::target)?;
+    let session_name = resolve_session_name(&cfg, session).map_err(Failure::target)?;
     let created = !(attach_or_create && find_tmux_session(&session_name)?.is_some());
     let opts = RunOptions::new(
-        session,
+        Some(session_name.clone()),
         attach,
         attach_or_create,
         params.flag("inherit-all-env"),
     );
-    let path = std::env::temp_dir().join(format!("devo-{}.sh", std::process::id()));
-    let script = generate_script(&cfg, &opts, Some(&path)).map_err(Failure::target)?;
-    write_script(&path, &script).map_err(|error| Failure::Other(format!("{error:#}")))?;
+    let script = generate_script(&cfg, &opts).map_err(Failure::target)?;
+    let script_file =
+        TempScript::write(&script).map_err(|error| Failure::Other(format!("{error:#}")))?;
     let attached = attach || attach_or_create;
     let stdout = if attached {
         Stdio::inherit()
@@ -464,14 +513,13 @@ fn start_session(params: &Params) -> Result<Value> {
             .map(Stdio::from)
             .map_err(|error| Failure::Other(format!("failed to duplicate stderr: {error}")))?
     };
-    let status = Process::new("/usr/bin/env")
-        .args(["bash", "-eux", "-o", "pipefail", "-o", "posix"])
-        .arg(&path)
+    let status = Process::new("bash")
+        .args(["-eux", "-o", "pipefail", "-o", "posix", "--"])
+        .arg(&script_file.0)
         .stdout(stdout)
         .status()
         .map_err(|error| Failure::Other(format!("failed to run bash: {error}")))?;
     if !status.success() {
-        let _ = fs::remove_file(&path);
         return Err(Failure::Target(format!(
             "session script for `{session_name}` failed ({status})"
         )));
@@ -483,13 +531,38 @@ fn start_session(params: &Params) -> Result<Value> {
     })
 }
 
-fn write_script(path: &Path, script: &str) -> anyhow::Result<()> {
-    let mut f = fs::File::create(path)
-        .with_context(|| format!("failed to create temp script: {}", path.display()))?;
-    f.write_all(script.as_bytes())
-        .context("failed to write temp script")?;
-    f.flush().context("failed to flush temp script")?;
-    Ok(())
+struct TempScript(PathBuf);
+
+impl TempScript {
+    fn write(script: &str) -> anyhow::Result<Self> {
+        let dir = std::env::temp_dir();
+        for index in 0..128 {
+            let path = dir.join(format!("devo-{}-{index}.sh", std::process::id()));
+            let mut file = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error).context("failed to create temporary session script")
+                }
+            };
+            let script_file = Self(path);
+            file.write_all(script.as_bytes())
+                .context("failed to write temporary session script")?;
+            return Ok(script_file);
+        }
+        bail!("could not allocate a temporary session script");
+    }
+}
+
+impl Drop for TempScript {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 fn describe_session(params: &Params) -> Result<Value> {
@@ -646,7 +719,7 @@ fn inherit_env_names(cfg: &Config, opts: &RunOptions) -> Vec<String> {
     names
 }
 
-fn load_config(path: &Path) -> Result<Config> {
+fn load_config_with_mode(path: &Path, strict: bool) -> Result<Config> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -663,10 +736,59 @@ fn load_config(path: &Path) -> Result<Config> {
     let cfg: Config = serde_norway::from_str(&body).map_err(|error| {
         Failure::Target(format!("failed to parse YAML {}: {error}", path.display()))
     })?;
-    validate_config(&cfg).map_err(|error| {
+    let validation = (|| {
+        if strict {
+            reject_unknown_keys(&body)?;
+        }
+        validate_config(&cfg)
+    })();
+    validation.map_err(|error| {
         Failure::Target(format!("invalid config {}: {error:#}", path.display()))
     })?;
     Ok(cfg)
+}
+
+fn reject_unknown_keys(body: &str) -> anyhow::Result<()> {
+    fn check_mapping(
+        value: &serde_norway::Value,
+        known: &[&str],
+        location: &str,
+    ) -> anyhow::Result<()> {
+        if let Some(mapping) = value.as_mapping() {
+            for key in mapping.keys() {
+                match key.as_str() {
+                    Some(key) if known.contains(&key) => {}
+                    Some(key) => bail!("{location}: unknown key {key:?}"),
+                    None => bail!("{location}: expected a string key"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let root: serde_norway::Value = serde_norway::from_str(body)?;
+    check_mapping(
+        &root,
+        &[
+            "session",
+            "hook_session_closed",
+            "hook_session_started",
+            "inherit_env",
+            "tasks",
+            "focus",
+        ],
+        "config",
+    )?;
+    if let Some(tasks) = root.get("tasks").and_then(serde_norway::Value::as_sequence) {
+        for (index, task) in tasks.iter().enumerate() {
+            check_mapping(
+                task,
+                &["id", "pane", "cmd"],
+                &format!("tasks[{}]", index + 1),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_config(cfg: &Config) -> anyhow::Result<()> {
@@ -674,13 +796,33 @@ fn validate_config(cfg: &Config) -> anyhow::Result<()> {
         bail!("tasks must not be empty");
     }
 
+    if let Some(template) = &cfg.session {
+        Template::parse(template)?;
+    }
     for name in &cfg.inherit_env {
         validate_env_var_name(name)?;
+    }
+    for (field, value) in [
+        ("hook_session_started", cfg.hook_session_started.as_deref()),
+        ("hook_session_closed", cfg.hook_session_closed.as_deref()),
+    ] {
+        if value.is_some_and(|value| value.contains('\0')) {
+            bail!("{field} must not contain a NUL byte");
+        }
     }
 
     let mut ids = HashMap::new();
     let mut pane_vars = HashMap::<String, String>::new();
     for (idx, t) in cfg.tasks.iter().enumerate() {
+        if t.id.trim().is_empty() || t.id.chars().any(char::is_control) {
+            bail!(
+                "tasks[{}].id must be nonblank and contain no control characters",
+                idx + 1
+            );
+        }
+        if t.cmd.lines().iter().any(|line| line.contains('\0')) {
+            bail!("task {:?}: cmd must not contain a NUL byte", t.id);
+        }
         if ids.insert(t.id.clone(), idx).is_some() {
             bail!("duplicate task id: {}", t.id);
         }
@@ -695,24 +837,20 @@ fn validate_config(cfg: &Config) -> anyhow::Result<()> {
         }
     }
 
-    let root_count = cfg
-        .tasks
-        .iter()
-        .filter(|t| matches!(effective_pane_spec(cfg, t), Ok(PaneSpec::Root)))
-        .count();
-    if root_count != 1 {
-        bail!("exactly one task must use pane = \"root\" (found {root_count})");
-    }
-
+    let mut root_count = 0;
     for t in &cfg.tasks {
-        match effective_pane_spec(cfg, t)? {
-            PaneSpec::Root => {}
+        match effective_pane_spec(cfg, t).with_context(|| format!("task {:?}: pane", t.id))? {
+            PaneSpec::Root => root_count += 1,
             PaneSpec::RightOf(ref base) | PaneSpec::DownOf(ref base) => {
                 if !ids.contains_key(base) {
                     bail!("task {} references unknown pane base {}", t.id, base);
                 }
             }
         }
+    }
+
+    if root_count != 1 {
+        bail!("exactly one task must use pane = \"root\" (found {root_count})");
     }
 
     if let Some(focus) = &cfg.focus {
@@ -818,6 +956,10 @@ fn topo_sort(cfg: &Config) -> anyhow::Result<Vec<Task>> {
 }
 
 const SESSION_KEY_LINES: &[&str] = &[
+    "if [[ $SESSION_NAME =~ [[:cntrl:]] ]]; then",
+    "  echo 'devo: the session name must not contain control characters' >&2",
+    "  exit 1",
+    "fi",
     "DEVO_SESSION_KEY=\"$(printf '%s' \"$SESSION_NAME\" | od -A n -t x1 -v | tr -d '[:space:]')\"",
     "if [ -z \"$DEVO_SESSION_KEY\" ]; then",
     "  echo \"devo: the session name is empty\" >&2",
@@ -856,7 +998,6 @@ const SESSION_DIR_CHECK_LINES: &[&str] = &[
     "  echo \"devo: refusing to use $DEVO_SESSION_DIR: a symbolic link, or not owned by the current user\" >&2",
     "  exit 1",
     "fi",
-    "rm -rf \"$DEVO_SESSION_DIR\"",
 ];
 
 /// The cleanup script starts with its session's id, directory and name,
@@ -868,6 +1009,7 @@ const CLEANUP_SCRIPT_HEAD_LINES: &[&str] = &[
     "  printf 'devo_session_id=%q\\n' \"$DEVO_SESSION_ID\"",
     "  printf 'devo_session_dir=%q\\n' \"$DEVO_SESSION_DIR\"",
     "  printf 'devo_session_name=%q\\n' \"$SESSION_NAME\"",
+    "  printf 'devo_hook_index=%q\\n' \"$DEVO_HOOK_INDEX\"",
     "} > \"$DEVO_SESSION_CLEANUP_SCRIPT\"",
 ];
 
@@ -876,11 +1018,11 @@ const CLEANUP_SCRIPT_HEAD_LINES: &[&str] = &[
 /// directory whatever the exit status of `hook_session_closed`, which runs
 /// in a subshell after it.
 const CLEANUP_SCRIPT_BODY_LINES: &[&str] = &[
-    "if [ \"\\${1-}\" != \"\\$devo_session_id\" ]; then",
+    "if [ \"${1-}\" != \"$devo_session_id\" ]; then",
     "  exit 0",
     "fi",
-    "trap 'tmux set-hook -gu \"session-closed[$DEVO_HOOK_INDEX]\" || true; rm -rf -- \"\\$devo_session_dir\"' EXIT",
-    "export SESSION_NAME=\"\\$devo_session_name\"",
+    "trap 'tmux set-hook -gu \"session-closed[$devo_hook_index]\" || true; rm -rf -- \"$devo_session_dir\"' EXIT",
+    "export SESSION_NAME=\"$devo_session_name\"",
     "(",
     "set -euo pipefail -o posix",
 ];
@@ -899,11 +1041,7 @@ fn push_lines(lines: &mut Vec<String>, block: &[&str]) {
     lines.extend(block.iter().map(|line| (*line).to_owned()));
 }
 
-fn generate_script(
-    cfg: &Config,
-    opts: &RunOptions,
-    script_path: Option<&PathBuf>,
-) -> anyhow::Result<String> {
+fn generate_script(cfg: &Config, opts: &RunOptions) -> anyhow::Result<String> {
     let tasks = topo_sort(cfg)?;
 
     let mut id_to_var = HashMap::<String, String>::new();
@@ -914,12 +1052,9 @@ fn generate_script(
     let mut lines = Vec::<String>::new();
     lines.push("#!/usr/bin/env bash".to_string());
     lines.push("set -euxo pipefail -o posix".to_string());
-    if let Some(p) = script_path {
-        lines.push(format!("rm -f {}", sh_expand_quote(&p.to_string_lossy())));
-    }
     lines.push(format!(
         "SESSION_NAME={}",
-        session_shell_value(cfg, opts.session.as_deref())
+        session_shell_value(cfg, opts.session.as_deref())?
     ));
     let inherit_env_names = inherit_env_names(cfg, opts);
     let use_inherit_env = !inherit_env_names.is_empty();
@@ -927,8 +1062,11 @@ fn generate_script(
 
     push_lines(&mut lines, SESSION_KEY_LINES);
     lines.push(format!(
-        "DEVO_EXISTING_SESSION_ID=\"$(tmux list-sessions -F '{SESSION_LIST_FORMAT}' 2>/dev/null | DEVO_SESSION_NAME=\"$SESSION_NAME\" awk -F '\\t' -v key=\"$DEVO_SESSION_KEY\" '$2 \"\" == key \"\" {{ id = $1; exit }} $3 \"\" == ENVIRON[\"DEVO_SESSION_NAME\"] \"\" && named == \"\" {{ named = $1 }} END {{ if (id != \"\") print id; else if (named != \"\") print named }}' || true)\""
+        "DEVO_TMUX_SESSIONS=\"$(tmux list-sessions -F '{SESSION_LIST_FORMAT}' 2>/dev/null || true)\""
     ));
+    lines.push(
+        r#"DEVO_EXISTING_SESSION_ID="$(printf '%s\n' "$DEVO_TMUX_SESSIONS" | DEVO_SESSION_NAME="$SESSION_NAME" awk -F '\t' -v key="$DEVO_SESSION_KEY" '$2 "" == key "" { id = $1; exit } $2 == "" && $3 "" == ENVIRON["DEVO_SESSION_NAME"] "" && named == "" { named = $1 } END { if (id != "") print id; else if (named != "") print named }')""#.to_owned(),
+    );
     lines.push("if [ -n \"$DEVO_EXISTING_SESSION_ID\" ]; then".to_string());
     if opts.attach_or_create {
         lines.push("  exec tmux attach-session -t \"$DEVO_EXISTING_SESSION_ID\"".to_string());
@@ -943,9 +1081,18 @@ fn generate_script(
         push_lines(&mut lines, SESSION_DIR_CHECK_LINES);
     }
 
-    lines.push(
-        "DEVO_SESSION_ID=\"$(tmux new-session -d -s \"$SESSION_NAME\" -P -F '#{session_id}')\""
-            .to_string(),
+    push_lines(
+        &mut lines,
+        &[
+            "# tmux normalizes dots and colons in session names to underscores.",
+            "# Use a tmux-assigned name when that display name is already in use.",
+            r#"DEVO_TMUX_NAME="$(printf '%s' "$SESSION_NAME" | tr '.:' '__')""#,
+            r#"if printf '%s\n' "$DEVO_TMUX_SESSIONS" | DEVO_TMUX_NAME="$DEVO_TMUX_NAME" awk -F '\t' '$3 "" == ENVIRON["DEVO_TMUX_NAME"] "" { found = 1 } END { exit !found }'; then"#,
+            r#"  DEVO_SESSION_ID="$(tmux new-session -d -P -F '#{session_id}')""#,
+            "else",
+            r#"  DEVO_SESSION_ID="$(tmux new-session -d -s "$SESSION_NAME" -P -F '#{session_id}')""#,
+            "fi",
+        ],
     );
     lines.push(
         "tmux set-option -t \"$DEVO_SESSION_ID\" @devo_session_key \"$DEVO_SESSION_KEY\""
@@ -953,6 +1100,7 @@ fn generate_script(
     );
 
     if needs_session_dir {
+        lines.push("rm -rf -- \"$DEVO_SESSION_DIR\"".to_string());
         lines.push("mkdir -m 700 \"$DEVO_SESSION_DIR\"".to_string());
         lines.push("trap 'rm -rf -- \"$DEVO_SESSION_DIR\"' EXIT".to_string());
     }
@@ -969,6 +1117,7 @@ fn generate_script(
                 name, name
             ));
         }
+        lines.push("  printf -v DEVO_ENV_SOURCE 'source %q' \"$DEVO_ENV_SNAPSHOT\"".to_string());
         lines.push("  set -x".to_string());
         lines.push("} 2>/dev/null".to_string());
     }
@@ -987,16 +1136,26 @@ fn generate_script(
             "DEVO_HOOK_INDEX=$(( $(printf '%s' \"$SESSION_NAME\" | cksum | cut -d' ' -f1) % 2147483647 ))".to_string(),
         );
         push_lines(&mut lines, CLEANUP_SCRIPT_HEAD_LINES);
-        lines.push("cat >> \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<__DEVO_HOOK__".to_string());
+        let hook = cfg
+            .hook_session_closed
+            .as_deref()
+            .map(normalize_session_closed_hook);
+        let mut delimiter = "__DEVO_HOOK__".to_string();
+        while hook
+            .as_deref()
+            .is_some_and(|hook| hook.lines().any(|line| line == delimiter))
+        {
+            delimiter.push('_');
+        }
+        lines.push(format!(
+            "cat >> \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<'{delimiter}'"
+        ));
         push_lines(&mut lines, CLEANUP_SCRIPT_BODY_LINES);
-        if let Some(hook) = &cfg.hook_session_closed {
-            let normalized_hook = normalize_session_closed_hook(hook);
-            for line in normalized_hook.lines() {
-                lines.push(line.to_string());
-            }
+        if let Some(hook) = hook {
+            lines.push(hook);
         }
         lines.push(")".to_string());
-        lines.push("__DEVO_HOOK__".to_string());
+        lines.push(delimiter);
         lines.push("chmod +x \"$DEVO_SESSION_CLEANUP_SCRIPT\"".to_string());
         push_lines(&mut lines, CLEANUP_HOOK_LINES);
     }
@@ -1049,9 +1208,8 @@ fn generate_script(
 
         if use_inherit_env {
             lines.push(format!(
-                "tmux send-keys -t \"${{{}}}\" {} Enter",
-                this_var,
-                sh_expand_quote("source \"$DEVO_ENV_SNAPSHOT\"")
+                "tmux send-keys -t \"${{{}}}\" -l -- \"$DEVO_ENV_SOURCE\"\ntmux send-keys -t \"${{{}}}\" Enter",
+                this_var, this_var
             ));
         }
 
@@ -1060,9 +1218,10 @@ fn generate_script(
                 continue;
             }
             lines.push(format!(
-                "tmux send-keys -t \"${{{}}}\" {} Enter",
+                "tmux send-keys -t \"${{{}}}\" -l -- {}\ntmux send-keys -t \"${{{}}}\" Enter",
                 this_var,
-                sh_single_quote(line)
+                sh_single_quote(line),
+                this_var
             ));
         }
     }
@@ -1198,163 +1357,42 @@ fn match_tmux_session(list: &str, session_name: &str) -> Option<String> {
     sessions
         .iter()
         .find(|(_, session_key, _)| *session_key == key)
-        .or_else(|| sessions.iter().find(|(_, _, name)| *name == session_name))
+        .or_else(|| {
+            sessions
+                .iter()
+                .find(|(_, key, name)| key.is_empty() && *name == session_name)
+        })
         .map(|(id, _, _)| (*id).to_owned())
 }
 
 fn resolve_session_name(cfg: &Config, override_session: Option<String>) -> anyhow::Result<String> {
-    if let Some(session) = override_session {
-        if session.is_empty() {
-            bail!("--session-name must not be empty");
-        }
-        return Ok(session);
+    let session = match (override_session, cfg.session.as_deref()) {
+        (Some(session), _) => session,
+        (None, Some(template)) => expand_env_vars(template)?,
+        (None, None) => std::env::var("SESSION_NAME")
+            .context("session is not set and SESSION_NAME is not available")?,
+    };
+    if session.is_empty() {
+        bail!("resolved session name is empty");
     }
-    match cfg.session.as_deref() {
-        Some(session) => {
-            let resolved = expand_env_vars(session)?;
-            if resolved.is_empty() {
-                bail!("resolved session name is empty");
-            }
-            Ok(resolved)
-        }
-        None => {
-            let session = std::env::var("SESSION_NAME")
-                .context("session is not set and SESSION_NAME is not available")?;
-            if session.is_empty() {
-                bail!("resolved session name is empty");
-            }
-            Ok(session)
-        }
+    if session.chars().any(char::is_control) {
+        bail!("resolved session name must not contain control characters");
     }
+    Ok(session)
 }
 
-fn session_shell_value(cfg: &Config, override_session: Option<&str>) -> String {
-    match override_session {
-        Some(session) => sh_single_quote(session),
-        None => match cfg.session.as_deref() {
-            Some(session) => sh_expand_quote(session),
-            None => "\"${SESSION_NAME:?session is not set and SESSION_NAME is not available}\""
-                .to_string(),
-        },
-    }
+fn session_shell_value(cfg: &Config, override_session: Option<&str>) -> anyhow::Result<String> {
+    Ok(match (override_session, cfg.session.as_deref()) {
+        (Some(session), _) => sh_single_quote(session),
+        (None, Some(template)) => Template::parse(template)?.shell_word(),
+        (None, None) => {
+            "\"${SESSION_NAME:?session is not set and SESSION_NAME is not available}\"".to_string()
+        }
+    })
 }
 
 fn expand_env_vars(input: &str) -> anyhow::Result<String> {
-    let mut out = String::new();
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '$' {
-            out.push(ch);
-            continue;
-        }
-
-        if chars.peek() == Some(&'{') {
-            chars.next();
-            let mut body = String::new();
-            let mut depth = 1usize;
-            while let Some(next) = chars.next() {
-                if next == '$' && chars.peek() == Some(&'{') {
-                    chars.next();
-                    depth += 1;
-                    body.push_str("${");
-                    continue;
-                }
-                if next == '}' {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                    body.push('}');
-                    continue;
-                }
-                body.push(next);
-            }
-            if depth != 0 {
-                bail!("unterminated brace expansion: {input}");
-            }
-            out.push_str(&expand_brace_body(&body)?);
-            continue;
-        }
-
-        let mut name = String::new();
-        while let Some(next) = chars.peek() {
-            if next.is_ascii_alphanumeric() || *next == '_' {
-                name.push(*next);
-                chars.next();
-            } else {
-                break;
-            }
-        }
-        if name.is_empty() {
-            out.push('$');
-        } else {
-            validate_env_var_name(&name)?;
-            out.push_str(&std::env::var(&name).unwrap_or_default());
-        }
-    }
-
-    Ok(out)
-}
-
-fn find_top_level_brace_op(body: &str) -> Option<(usize, &'static str)> {
-    let bytes = body.as_bytes();
-    let mut i = 0;
-    let mut depth = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            depth += 1;
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'}' && depth > 0 {
-            depth -= 1;
-            i += 1;
-            continue;
-        }
-        if depth == 0 && bytes[i] == b':' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'-' {
-                return Some((i, ":-"));
-            }
-            if bytes[i + 1] == b'+' {
-                return Some((i, ":+"));
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn expand_brace_body(body: &str) -> anyhow::Result<String> {
-    if let Some((idx, op)) = find_top_level_brace_op(body) {
-        let name = &body[..idx];
-        let word = &body[idx + 2..];
-        validate_env_var_name(name)?;
-        let value = std::env::var(name).unwrap_or_default();
-        return match op {
-            ":-" => Ok(if value.is_empty() {
-                expand_env_vars(word)?
-            } else {
-                value
-            }),
-            ":+" => Ok(if value.is_empty() {
-                String::new()
-            } else {
-                expand_env_vars(word)?
-            }),
-            _ => unreachable!(),
-        };
-    }
-
-    validate_env_var_name(body)?;
-    Ok(std::env::var(body).unwrap_or_default())
-}
-
-fn sh_expand_quote(s: &str) -> String {
-    let escaped = s
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('`', "\\`");
-    format!("\"{}\"", escaped)
+    Ok(Template::parse(input)?.resolve(&|name| std::env::var(name).unwrap_or_default()))
 }
 
 fn sh_single_quote(s: &str) -> String {
@@ -1363,7 +1401,10 @@ fn sh_single_quote(s: &str) -> String {
 
 fn normalize_session_closed_hook(hook: &str) -> String {
     let trimmed = hook.trim();
-    let Some(rest) = trimmed.strip_prefix("run-shell") else {
+    let Some(rest) = trimmed
+        .strip_prefix("run-shell")
+        .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    else {
         return trimmed.to_string();
     };
 
@@ -1506,9 +1547,14 @@ mod tests {
 
     #[test]
     fn config_errors_are_classified_by_side() {
-        assert_eq!(load_config(Path::new("devo.toml")).unwrap_err().code(), 252);
         assert_eq!(
-            load_config(Path::new("/nonexistent/devo.yaml"))
+            load_config_with_mode(Path::new("devo.toml"), false)
+                .unwrap_err()
+                .code(),
+            252
+        );
+        assert_eq!(
+            load_config_with_mode(Path::new("/nonexistent/devo.yaml"), false)
                 .unwrap_err()
                 .code(),
             254
@@ -1543,7 +1589,7 @@ mod tests {
         with_env("DEVO_TEST_INHERIT_ALL", Some("1"), || {
             let cfg = single_task_config(vec!["APP_ROOT".to_string()]);
 
-            let script = generate_script(&cfg, &inherit_all_env_opts(), None).expect("script");
+            let script = generate_script(&cfg, &inherit_all_env_opts()).expect("script");
 
             assert!(script.contains(
                 "printf 'export %s=%q\\n' 'APP_ROOT' \"${APP_ROOT-}\" >> \"$DEVO_ENV_SNAPSHOT\""
@@ -1563,9 +1609,7 @@ mod tests {
                     .count(),
                 1
             );
-            assert!(script.contains(
-                "tmux send-keys -t \"${PANE_APP}\" \"source \\\"$DEVO_ENV_SNAPSHOT\\\"\" Enter"
-            ));
+            assert!(script.contains("tmux send-keys -t \"${PANE_APP}\" -l -- \"$DEVO_ENV_SOURCE\""));
         });
     }
 
@@ -1574,7 +1618,7 @@ mod tests {
         with_env("DEVO_TEST_INHERIT_OFF", Some("1"), || {
             let cfg = single_task_config(Vec::new());
 
-            let script = generate_script(&cfg, &run_opts(), None).expect("script");
+            let script = generate_script(&cfg, &run_opts()).expect("script");
 
             assert!(!script.contains("DEVO_TEST_INHERIT_OFF"));
             assert!(!script.contains("DEVO_ENV_SNAPSHOT"));
@@ -1608,10 +1652,10 @@ mod tests {
             focus: None,
         };
 
-        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+        let script = generate_script(&cfg, &run_opts()).expect("script");
 
         assert!(script.contains(
-            "tmux send-keys -t \"${PANE_APP}\" 'psql \"${DATABASE_URL%%\\?*}\" -c '\"'\"'select 1'\"'\"' && echo $(id -u)' Enter"
+            "tmux send-keys -t \"${PANE_APP}\" -l -- 'psql \"${DATABASE_URL%%\\?*}\" -c '\"'\"'select 1'\"'\"' && echo $(id -u)'"
         ));
     }
 
@@ -1742,13 +1786,11 @@ mod tests {
             focus: None,
         };
 
-        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+        let script = generate_script(&cfg, &run_opts()).expect("script");
 
-        assert!(script.contains(
-            "tmux send-keys -t \"${PANE_APP}\" \"source \\\"$DEVO_ENV_SNAPSHOT\\\"\" Enter"
-        ));
+        assert!(script.contains("tmux send-keys -t \"${PANE_APP}\" -l -- \"$DEVO_ENV_SOURCE\""));
         assert!(
-            script.contains("tmux send-keys -t \"${PANE_APP}\" 'cd $APP_ROOT && make dev' Enter")
+            script.contains("tmux send-keys -t \"${PANE_APP}\" -l -- 'cd $APP_ROOT && make dev'")
         );
     }
 
@@ -1767,9 +1809,9 @@ mod tests {
             focus: None,
         };
 
-        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+        let script = generate_script(&cfg, &run_opts()).expect("script");
 
-        let task_command = script.find("tmux send-keys -t \"${PANE_APP}\" 'make dev' Enter");
+        let task_command = script.find("tmux send-keys -t \"${PANE_APP}\" -l -- 'make dev'");
         let hook_export = script.find("export SESSION_NAME");
         let hook_command = script.find("echo \"$SESSION_NAME\"");
         assert!(task_command.is_some());
@@ -1778,14 +1820,14 @@ mod tests {
         assert!(task_command.unwrap() < hook_export.unwrap());
         assert!(hook_export.unwrap() < hook_command.unwrap());
         assert!(
-            !script.contains("tmux send-keys -t \"${PANE_APP}\" 'echo \"$SESSION_NAME\"' Enter")
+            !script.contains("tmux send-keys -t \"${PANE_APP}\" -l -- 'echo \"$SESSION_NAME\"'")
         );
     }
 
     #[test]
     fn env_snapshot_block_disables_xtrace() {
         let cfg = single_task_config(vec!["DEVO_TEST_SECRET".to_string()]);
-        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+        let script = generate_script(&cfg, &run_opts()).expect("script");
 
         let block_start = script
             .find("{\n  set +x\n")
@@ -1829,7 +1871,7 @@ mod tests {
             .expect("chmod stub tmux");
 
         let cfg = single_task_config(vec!["DEVO_TEST_SECRET".to_string()]);
-        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+        let script = generate_script(&cfg, &run_opts()).expect("script");
         let script_path = temp_dir.join("session.sh");
         fs::write(&script_path, &script).expect("write script");
 
@@ -1864,7 +1906,7 @@ mod tests {
     #[test]
     fn session_dir_uses_runtime_dir_and_safety_checks() {
         let cfg = single_task_config(vec!["APP_ROOT".to_string()]);
-        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+        let script = generate_script(&cfg, &run_opts()).expect("script");
 
         assert!(script.contains("  DEVO_RUNTIME_DIR=\"$XDG_RUNTIME_DIR/devo\""));
         assert!(script.contains("  DEVO_RUNTIME_DIR=\"${TMPDIR:-/tmp}/devo-$(id -u)\""));
@@ -1881,12 +1923,12 @@ mod tests {
     fn hook_index_is_computed_before_cleanup_heredoc() {
         let mut cfg = single_task_config(vec!["APP_ROOT".to_string()]);
         cfg.hook_session_closed = Some("echo closed".to_string());
-        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+        let script = generate_script(&cfg, &run_opts()).expect("script");
 
         let hook_index_pos = position(&script, "DEVO_HOOK_INDEX=");
         let heredoc_pos = position(
             &script,
-            "cat >> \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<__DEVO_HOOK__",
+            "cat >> \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<'__DEVO_HOOK__'",
         );
         assert!(hook_index_pos < heredoc_pos);
     }
@@ -1894,18 +1936,18 @@ mod tests {
     fn cleanup_heredoc(script: &str) -> &str {
         let start = position(
             script,
-            "cat >> \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<__DEVO_HOOK__",
+            "cat >> \"$DEVO_SESSION_CLEANUP_SCRIPT\" <<'__DEVO_HOOK__'",
         );
         let end = start + position(&script[start..], "\n__DEVO_HOOK__");
         &script[start..end]
     }
 
-    const CLEANUP_TRAP: &str = "trap 'tmux set-hook -gu \"session-closed[$DEVO_HOOK_INDEX]\" || true; rm -rf -- \"\\$devo_session_dir\"' EXIT";
+    const CLEANUP_TRAP: &str = "trap 'tmux set-hook -gu \"session-closed[$devo_hook_index]\" || true; rm -rf -- \"$devo_session_dir\"' EXIT";
 
     #[test]
     fn cleanup_hook_is_registered_for_inherit_env_without_hook_session_closed() {
         let cfg = single_task_config(vec!["APP_ROOT".to_string()]);
-        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+        let script = generate_script(&cfg, &run_opts()).expect("script");
 
         assert!(script.contains(
             "tmux set-hook -g \"session-closed[$DEVO_HOOK_INDEX]\" \"$DEVO_HOOK_COMMAND\""
@@ -1917,13 +1959,10 @@ mod tests {
     fn cleanup_removal_does_not_depend_on_the_user_hook_status() {
         let mut cfg = single_task_config(vec!["APP_ROOT".to_string()]);
         cfg.hook_session_closed = Some("echo user-cleanup".to_string());
-        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+        let script = generate_script(&cfg, &run_opts()).expect("script");
         let heredoc = cleanup_heredoc(&script);
 
-        let filter_pos = position(
-            heredoc,
-            "if [ \"\\${1-}\" != \"\\$devo_session_id\" ]; then",
-        );
+        let filter_pos = position(heredoc, "if [ \"${1-}\" != \"$devo_session_id\" ]; then");
         let trap_pos = position(heredoc, CLEANUP_TRAP);
         let subshell_pos = position(heredoc, "\n(\nset -euo pipefail -o posix\n");
         let user_pos = position(heredoc, "echo user-cleanup");
@@ -2130,7 +2169,8 @@ mod tests {
             let rust_result = expand_env_vars(input);
 
             let mut cmd = Process::new("bash");
-            cmd.args(["-c", &format!("printf %s \"{input}\"")]);
+            let shell_word = Template::parse(input).unwrap().shell_word();
+            cmd.args(["-uc", &format!("printf %s {shell_word}")]);
             for (k, v) in *envs {
                 match v {
                     Some(val) => {
@@ -2278,7 +2318,7 @@ mod tests {
         let mut cfg = single_task_config(vec!["DEVO_TEST_STUB_ENV".to_string()]);
         cfg.hook_session_closed = hook_session_closed.map(str::to_owned);
         let opts = RunOptions::new(Some(session.to_owned()), false, false, false);
-        generate_script(&cfg, &opts, None).expect("script")
+        generate_script(&cfg, &opts).expect("script")
     }
 
     #[test]
@@ -2402,7 +2442,7 @@ mod tests {
         with_env("DEVO_TEST_EMPTY_SESSION", None, || {
             let mut cfg = single_task_config(vec!["DEVO_TEST_STUB_ENV".to_string()]);
             cfg.session = Some("${DEVO_TEST_EMPTY_SESSION:-}".to_string());
-            let script = generate_script(&cfg, &run_opts(), None).expect("script");
+            let script = generate_script(&cfg, &run_opts()).expect("script");
 
             let stub = StubRun::new();
             let output = stub.run(&script, |_| {});
@@ -2419,7 +2459,7 @@ mod tests {
         let mut cfg = single_task_config(Vec::new());
         cfg.session = Some("a.b:c".to_string());
         let opts = RunOptions::new(None, true, false, false);
-        let script = generate_script(&cfg, &opts, None).expect("script");
+        let script = generate_script(&cfg, &opts).expect("script");
         assert!(script.contains(
             "DEVO_SESSION_ID=\"$(tmux new-session -d -s \"$SESSION_NAME\" -P -F '#{session_id}')\""
         ));
@@ -2454,7 +2494,7 @@ mod tests {
     fn parent_directory_is_verified_before_any_removal_write_or_new_session() {
         let mut cfg = single_task_config(vec!["APP_ROOT".to_string()]);
         cfg.hook_session_closed = Some("echo closed".to_string());
-        let script = generate_script(&cfg, &run_opts(), None).expect("script");
+        let script = generate_script(&cfg, &run_opts()).expect("script");
 
         let parent_check = position(
             &script,
@@ -2646,7 +2686,7 @@ mod tests {
     fn existing_session_script(attach_or_create: bool) -> String {
         let cfg = single_task_config(vec!["DEVO_TEST_STUB_ENV".to_string()]);
         let opts = RunOptions::new(Some("devo".to_owned()), false, attach_or_create, false);
-        generate_script(&cfg, &opts, None).expect("script")
+        generate_script(&cfg, &opts).expect("script")
     }
 
     /// Places a session directory for `devo` holding `cleanup.sh`.
