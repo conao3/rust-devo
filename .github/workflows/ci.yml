@@ -84,7 +84,7 @@ jobs:
             ${{ runner.os }}-cargo-
       - name: Install Nix
         if: github.event_name != 'schedule'
-        uses: cachix/install-nix-action@v32.1.0
+        uses: cachix/install-nix-action@v32.1.1
       - name: Add Nix tmux to PATH
         if: github.event_name != 'schedule'
         run: |
@@ -121,7 +121,7 @@ jobs:
             ${{ runner.os }}-cargo-
       - name: Install Nix
         if: github.event_name != 'schedule'
-        uses: cachix/install-nix-action@v32.1.0
+        uses: cachix/install-nix-action@v32.1.1
       - name: Add Nix tmux to PATH
         if: github.event_name != 'schedule'
         run: |
