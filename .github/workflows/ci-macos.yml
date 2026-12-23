@@ -60,11 +60,8 @@ jobs:
         run: |
           TMUX_DIR="$(nix develop --command bash -c 'dirname "$(command -v tmux)"')"
           echo "$TMUX_DIR" >> "$GITHUB_PATH"
-      - name: Install distribution tmux (Linux)
-        if: github.event_name == 'schedule' && runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y tmux
       - name: Install distribution tmux (macOS)
-        if: github.event_name == 'schedule' && runner.os == 'macOS'
+        if: github.event_name == 'schedule'
         run: brew install tmux
       - run: cargo check --all-features
       - run: cargo test --all-features
