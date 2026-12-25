@@ -288,9 +288,20 @@ fn pascal_case(name: &str) -> String {
         .collect()
 }
 
+/// A `file://` value is the content of that file without its final line break.
 fn read_value(value: &str) -> std::result::Result<String, String> {
     match value.strip_prefix("file://") {
-        Some(path) => fs::read_to_string(path).map_err(|error| format!("{path}: {error}")),
+        Some(path) => {
+            let mut content =
+                fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+            if content.ends_with('\n') {
+                content.pop();
+                if content.ends_with('\r') {
+                    content.pop();
+                }
+            }
+            Ok(content)
+        }
         None => Ok(value.to_owned()),
     }
 }
@@ -356,14 +367,29 @@ fn main() -> ExitCode {
         }
     };
     match execute(&matches) {
-        Ok(output) => {
-            println!("{output}");
-            ExitCode::SUCCESS
-        }
+        Ok(output) => match print_result(&mut std::io::stdout().lock(), &output) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "error: failed to write the result: {error}"
+                );
+                ExitCode::from(255)
+            }
+        },
         Err(failure) => {
             eprintln!("error: {}", failure.message());
             ExitCode::from(failure.code())
         }
+    }
+}
+
+/// Writes the result. A reader that closes the pipe early (`devo ... | head`)
+/// is not a failure.
+fn print_result(out: &mut impl Write, output: &str) -> std::io::Result<()> {
+    match writeln!(out, "{output}").and_then(|()| out.flush()) {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
     }
 }
 
@@ -1034,8 +1060,16 @@ const CLEANUP_HOOK_LINES: &[&str] = &[
     r#"DEVO_HOOK_COMMAND="'$(printf '%s' "$DEVO_SESSION_CLEANUP_SCRIPT" | sed -e "s/'/'\\\\''/g" -e 's/#/##/g')' '#{hook_session}'""#,
     r#"DEVO_HOOK_COMMAND="run-shell '$(printf '%s' "$DEVO_HOOK_COMMAND" | sed "s/'/'\\\\''/g")'""#,
     r#"tmux set-hook -g "session-closed[$DEVO_HOOK_INDEX]" "$DEVO_HOOK_COMMAND""#,
-    "trap - EXIT",
+    KILL_SESSION_TRAP,
 ];
+
+/// Removes the new session when the script fails. Once the cleanup hook is
+/// registered, closing the session also removes its directory.
+const KILL_SESSION_TRAP: &str = "trap 'tmux kill-session -t \"$DEVO_SESSION_ID\" || true' EXIT";
+
+/// Removes the new session and its directory while no cleanup hook is registered.
+const REMOVE_SESSION_TRAP: &str =
+    "trap 'rm -rf -- \"$DEVO_SESSION_DIR\"; tmux kill-session -t \"$DEVO_SESSION_ID\" || true' EXIT";
 
 fn push_lines(lines: &mut Vec<String>, block: &[&str]) {
     lines.extend(block.iter().map(|line| (*line).to_owned()));
@@ -1062,7 +1096,7 @@ fn generate_script(cfg: &Config, opts: &RunOptions) -> anyhow::Result<String> {
 
     push_lines(&mut lines, SESSION_KEY_LINES);
     lines.push(format!(
-        "DEVO_TMUX_SESSIONS=\"$(tmux list-sessions -F '{SESSION_LIST_FORMAT}' 2>/dev/null || true)\""
+        "DEVO_TMUX_SESSIONS=\"$(tmux -u list-sessions -F '{SESSION_LIST_FORMAT}' 2>/dev/null || true)\""
     ));
     lines.push(
         r#"DEVO_EXISTING_SESSION_ID="$(printf '%s\n' "$DEVO_TMUX_SESSIONS" | DEVO_SESSION_NAME="$SESSION_NAME" awk -F '\t' -v key="$DEVO_SESSION_KEY" '$2 "" == key "" { id = $1; exit } $2 == "" && $3 "" == ENVIRON["DEVO_SESSION_NAME"] "" && named == "" { named = $1 } END { if (id != "") print id; else if (named != "") print named }')""#.to_owned(),
@@ -1086,14 +1120,17 @@ fn generate_script(cfg: &Config, opts: &RunOptions) -> anyhow::Result<String> {
         &[
             "# tmux normalizes dots and colons in session names to underscores.",
             "# Use a tmux-assigned name when that display name is already in use.",
+            "# new-session expands its name as a format, so each # is doubled.",
             r#"DEVO_TMUX_NAME="$(printf '%s' "$SESSION_NAME" | tr '.:' '__')""#,
             r#"if printf '%s\n' "$DEVO_TMUX_SESSIONS" | DEVO_TMUX_NAME="$DEVO_TMUX_NAME" awk -F '\t' '$3 "" == ENVIRON["DEVO_TMUX_NAME"] "" { found = 1 } END { exit !found }'; then"#,
             r#"  DEVO_SESSION_ID="$(tmux new-session -d -P -F '#{session_id}')""#,
             "else",
-            r#"  DEVO_SESSION_ID="$(tmux new-session -d -s "$SESSION_NAME" -P -F '#{session_id}')""#,
+            r#"  DEVO_SESSION_ID="$(tmux new-session -d -s "${SESSION_NAME//\#/##}" -P -F '#{session_id}')""#,
             "fi",
         ],
     );
+    lines.push("# Until the panes are ready, a failure removes the new session.".to_string());
+    lines.push(KILL_SESSION_TRAP.to_string());
     lines.push(
         "tmux set-option -t \"$DEVO_SESSION_ID\" @devo_session_key \"$DEVO_SESSION_KEY\""
             .to_string(),
@@ -1102,7 +1139,7 @@ fn generate_script(cfg: &Config, opts: &RunOptions) -> anyhow::Result<String> {
     if needs_session_dir {
         lines.push("rm -rf -- \"$DEVO_SESSION_DIR\"".to_string());
         lines.push("mkdir -m 700 \"$DEVO_SESSION_DIR\"".to_string());
-        lines.push("trap 'rm -rf -- \"$DEVO_SESSION_DIR\"' EXIT".to_string());
+        lines.push(REMOVE_SESSION_TRAP.to_string());
     }
 
     if use_inherit_env {
@@ -1196,14 +1233,15 @@ fn generate_script(cfg: &Config, opts: &RunOptions) -> anyhow::Result<String> {
         }
 
         lines.push(format!(
-            "tmux select-pane -t \"${{{}}}\" -T {}",
-            this_var,
-            sh_single_quote(&task.id)
-        ));
-        lines.push(format!(
             "tmux set-option -p -t \"${{{}}}\" @devo_task_id {}",
             this_var,
             sh_single_quote(&task.id)
+        ));
+        // `select-pane -T` expands its title as a format; reading the option
+        // back keeps a `#` in the task id literal.
+        lines.push(format!(
+            "tmux select-pane -t \"${{{}}}\" -T '#{{@devo_task_id}}'",
+            this_var
         ));
 
         if use_inherit_env {
@@ -1233,18 +1271,15 @@ fn generate_script(cfg: &Config, opts: &RunOptions) -> anyhow::Result<String> {
         lines.push(format!("tmux select-pane -t \"${{{}}}\"", var));
     }
 
+    lines.push("trap - EXIT".to_string());
+
     if let Some(hook) = &cfg.hook_session_started {
         lines.push(
             "# hook_session_started runs once after panes and task commands are started."
                 .to_string(),
         );
         lines.push("export SESSION_NAME".to_string());
-        for line in hook.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            lines.push(line.to_string());
-        }
+        lines.push(hook.trim_end().to_string());
     }
 
     if opts.attach || opts.attach_or_create {
@@ -1276,8 +1311,7 @@ fn session_status(cfg: &Config, session: Option<String>) -> Result<DescribeSessi
     };
 
     let output = Process::new("tmux")
-        .arg("list-panes")
-        .arg("-t")
+        .args(["-u", "list-panes", "-s", "-t"])
         .arg(&session_id)
         .arg("-F")
         .arg("#{pane_id}\t#{pane_index}\t#{@devo_task_id}\t#{pane_title}\t#{pane_active}\t#{pane_current_command}\t#{pane_current_path}")
@@ -1328,9 +1362,11 @@ fn session_key(session_name: &str) -> String {
 
 /// Returns the id of the session whose `@devo_session_key` is the key of
 /// `session_name`, or else the id of the session named exactly `session_name`.
+/// Without `-u`, tmux replaces tabs and non-ASCII characters in its output with
+/// underscores when the locale is not UTF-8.
 fn find_tmux_session(session_name: &str) -> Result<Option<String>> {
     let output = Process::new("tmux")
-        .arg("list-sessions")
+        .args(["-u", "list-sessions"])
         .arg("-F")
         .arg(SESSION_LIST_FORMAT)
         .stderr(Stdio::null())
@@ -1543,6 +1579,58 @@ mod tests {
                 }]
             })
         );
+    }
+
+    #[test]
+    fn result_output_tolerates_only_a_closed_pipe() {
+        struct Failing(std::io::ErrorKind);
+        impl Write for Failing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        use std::io::ErrorKind::{BrokenPipe, StorageFull};
+        assert!(print_result(&mut Failing(BrokenPipe), "x").is_ok());
+        assert_eq!(
+            print_result(&mut Failing(StorageFull), "x")
+                .unwrap_err()
+                .kind(),
+            StorageFull
+        );
+        let mut out = Vec::new();
+        print_result(&mut out, "x").unwrap();
+        assert_eq!(out, b"x\n");
+    }
+
+    #[test]
+    fn file_values_drop_one_final_line_break() {
+        let path = std::env::temp_dir().join(format!("devo-test-value-{}", std::process::id()));
+        for (content, expected) in [
+            ("name", "name"),
+            ("name\n", "name"),
+            ("name\r\n", "name"),
+            ("name\n\n", "name\n"),
+        ] {
+            fs::write(&path, content).unwrap();
+            assert_eq!(
+                read_value(&format!("file://{}", path.display())).unwrap(),
+                expected
+            );
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(read_value(&format!("file://{}", path.display())).is_err());
+    }
+
+    #[test]
+    fn hook_session_started_keeps_blank_lines() {
+        let hook = "cat <<'EOF'\na\n\nb\nEOF";
+        let mut cfg = single_task_config(Vec::new());
+        cfg.hook_session_started = Some(format!("{hook}\n"));
+        let script = generate_script(&cfg, &run_opts()).expect("script");
+        assert!(script.contains(&format!("export SESSION_NAME\n{hook}\n")));
     }
 
     #[test]
@@ -2037,6 +2125,7 @@ mod tests {
         assert!(session_dir.join("cleanup.sh").is_file());
         assert!(!stub.tmux_calls().contains("set-hook -gu"));
     }
+
     #[test]
     fn expand_env_vars_supports_nested_default_braces() {
         with_env("DEVO_TEST_NESTED_DEF_A", None, || {
@@ -2251,7 +2340,7 @@ mod tests {
         format!("#!{}\n{STUB_TMUX_BODY}", bash.display())
     }
 
-    const STUB_TMUX_BODY: &str = "if [ -n \"${DEVO_STUB_LOG:-}\" ]; then printf '%s\\n' \"$*\" >> \"$DEVO_STUB_LOG\"; fi\nif [ \"${1:-}\" = \"${DEVO_STUB_FAIL:-}\" ]; then exit 1; fi\ncase \"${1:-}\" in\n  new-session) echo '$0' ;;\n  list-panes|split-window) echo '%0' ;;\n  list-sessions) if [ -n \"${DEVO_STUB_SESSIONS:-}\" ]; then printf '%s\\n' \"$DEVO_STUB_SESSIONS\"; else exit 1; fi ;;\nesac\nexit 0\n";
+    const STUB_TMUX_BODY: &str = "if [ \"${1:-}\" = -u ]; then shift; fi\nif [ -n \"${DEVO_STUB_LOG:-}\" ]; then printf '%s\\n' \"$*\" >> \"$DEVO_STUB_LOG\"; fi\nif [ \"${1:-}\" = \"${DEVO_STUB_FAIL:-}\" ]; then exit 1; fi\ncase \"${1:-}\" in\n  new-session) echo '$0' ;;\n  list-panes|split-window) echo '%0' ;;\n  list-sessions) if [ -n \"${DEVO_STUB_SESSIONS:-}\" ]; then printf '%s\\n' \"$DEVO_STUB_SESSIONS\"; else exit 1; fi ;;\nesac\nexit 0\n";
 
     struct StubRun {
         root: PathBuf,
@@ -2461,7 +2550,7 @@ mod tests {
         let opts = RunOptions::new(None, true, false, false);
         let script = generate_script(&cfg, &opts).expect("script");
         assert!(script.contains(
-            "DEVO_SESSION_ID=\"$(tmux new-session -d -s \"$SESSION_NAME\" -P -F '#{session_id}')\""
+            "DEVO_SESSION_ID=\"$(tmux new-session -d -s \"${SESSION_NAME//\\#/##}\" -P -F '#{session_id}')\""
         ));
         assert!(script.contains("tmux list-panes -t \"$DEVO_SESSION_ID\""));
         assert!(script.contains("tmux attach-session -t \"$DEVO_SESSION_ID\""));
@@ -2632,7 +2721,7 @@ mod tests {
     fn session_directory_is_removed_when_the_start_fails_before_the_hook_is_registered() {
         let script = named_session_script("devo", Some("echo closed"));
         let mkdir_pos = position(&script, "mkdir -m 700 \"$DEVO_SESSION_DIR\"");
-        let trap_pos = position(&script, "trap 'rm -rf -- \"$DEVO_SESSION_DIR\"' EXIT");
+        let trap_pos = position(&script, REMOVE_SESSION_TRAP);
         let snapshot_pos = position(&script, "DEVO_ENV_SNAPSHOT=");
         let hook_pos = position(&script, "tmux set-hook -g ");
         let untrap_pos = position(&script, "\ntrap - EXIT\n");
@@ -2648,6 +2737,7 @@ mod tests {
         });
         assert!(!output.status.success());
         assert!(stub.tmux_calls().contains("set-hook -g session-closed["));
+        assert!(stub.tmux_calls().contains("kill-session -t $0\n"));
         assert_eq!(
             entries_of(&stub.runtime_dir().join("devo")),
             Vec::<String>::new()

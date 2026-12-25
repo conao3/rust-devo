@@ -138,22 +138,26 @@ impl IsolatedTmux {
         cmd
     }
 
-    fn show_global_hooks(&self) -> String {
+    fn tmux(&self, args: &[&str]) -> String {
         let out = Command::new(&self.real_tmux)
             .arg("-S")
             .arg(&self.socket)
-            .args(["show-hooks", "-g"])
+            .args(args)
             .env("PATH", &self.path_env)
             .env("TMUX_TMPDIR", &self.root)
             .env_remove("TMUX")
             .output()
-            .expect("run tmux show-hooks -g");
+            .expect("run tmux");
         assert!(
             out.status.success(),
-            "tmux show-hooks -g failed: {}",
+            "tmux {args:?} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn show_global_hooks(&self) -> String {
+        self.tmux(&["show-hooks", "-g"])
     }
 
     fn root(&self) -> &Path {
@@ -628,4 +632,121 @@ fn e2e_literal_snapshot_path_and_close_hook_reach_their_shells() {
         );
         thread::sleep(Duration::from_millis(25));
     }
+}
+
+#[test]
+fn e2e_sessions_are_found_in_a_non_utf8_locale() {
+    let harness = IsolatedTmux::new("clocale");
+    let config_path = harness.root().join("devo.yaml");
+    fs::write(&config_path, "tasks: [{id: app, cmd: ':'}]\n").unwrap();
+    let run = |operation: &str| {
+        harness
+            .devo_cmd()
+            .env("LC_ALL", "C")
+            .args(["session", operation, "--file"])
+            .arg(&config_path)
+            .args(["--session-name", "locale \u{65e5}"])
+            .output()
+            .unwrap()
+    };
+
+    let out = run("start-session");
+    assert!(out.status.success(), "{}", output_text(&out));
+    let out = run("start-session");
+    assert_eq!(out.status.code(), Some(254));
+    assert!(output_text(&out).contains("tmux session already exists"));
+    let out = run("describe-session");
+    assert!(out.status.success(), "{}", output_text(&out));
+    let described: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(described["Exists"], true);
+    assert_eq!(described["Panes"][0]["TaskId"], "app");
+    let out = run("stop-session");
+    assert!(out.status.success(), "{}", output_text(&out));
+}
+
+#[test]
+fn e2e_number_signs_in_names_are_not_expanded_by_tmux() {
+    let harness = IsolatedTmux::new("format");
+    let config_path = harness.root().join("devo.yaml");
+    fs::write(&config_path, "tasks: [{id: 'app#{pane_id}#1', cmd: ':'}]\n").unwrap();
+    let marker = harness.root().join("expanded");
+    let session_name = format!("fix#{{session_id}}#(touch {})", marker.display());
+    let out = harness
+        .devo_cmd()
+        .args(["session", "start-session", "--file"])
+        .arg(&config_path)
+        .args(["--session-name", &session_name])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", output_text(&out));
+
+    let described = harness.describe(&config_path, &session_name);
+    assert_eq!(described["Panes"][0]["TaskId"], "app#{pane_id}#1");
+    assert_eq!(described["Panes"][0]["Title"], "app#{pane_id}#1");
+    let names = harness.tmux(&["-u", "list-sessions", "-F", "#{session_name}"]);
+    assert_eq!(names.trim_end(), session_name.replace('.', "_"));
+    assert!(!marker.exists());
+}
+
+#[test]
+fn e2e_failed_pane_creation_removes_the_new_session() {
+    let harness = IsolatedTmux::new("rollback");
+    let config_path = harness.root().join("devo.yaml");
+    let marker = harness.root().join("hook-ran");
+    let tasks: String = (0..20)
+        .map(|index| format!("  - {{id: t{index}, cmd: ':'}}\n"))
+        .collect();
+    fs::write(
+        &config_path,
+        format!(
+            "inherit_env: [PATH]\nhook_session_closed: touch {}\ntasks:\n{tasks}",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let out = harness
+        .devo_cmd()
+        .args(["session", "start-session", "--file"])
+        .arg(&config_path)
+        .args(["--session-name", "rollback"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(254), "{}", output_text(&out));
+    assert!(output_text(&out).contains("no space for new pane"));
+    assert_eq!(harness.describe(&config_path, "rollback")["Exists"], false);
+
+    let devo_dir = harness.runtime_dir().join("devo");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(marker.exists()
+        && entries(&devo_dir).is_empty()
+        && !harness.show_global_hooks().contains("session-closed["))
+    {
+        assert!(Instant::now() < deadline, "cleanup did not finish");
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn e2e_describe_session_lists_the_panes_of_every_window() {
+    let harness = IsolatedTmux::new("windows");
+    let config_path = harness.root().join("devo.yaml");
+    fs::write(&config_path, "tasks: [{id: app, cmd: ':'}]\n").unwrap();
+    let out = harness
+        .devo_cmd()
+        .args(["session", "start-session", "--file"])
+        .arg(&config_path)
+        .args(["--session-name", "windows"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", output_text(&out));
+    harness.tmux(&["new-window", "-t", "windows:"]);
+
+    let described = harness.describe(&config_path, "windows");
+    let task_ids: Vec<&str> = described["Panes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pane| pane["TaskId"].as_str().unwrap())
+        .collect();
+    assert_eq!(task_ids, ["app", ""]);
 }

@@ -29,22 +29,25 @@
               overlay
             ];
           };
+          cargoPackage = (pkgs.lib.importTOML ./Cargo.toml).package;
           treefmtEval = treefmt-nix.lib.evalModule pkgs {
             projectRootFile = "flake.nix";
             programs.nixpkgs-fmt.enable = true;
-            programs.rustfmt.enable = true;
+            programs.rustfmt = {
+              enable = true;
+              package = pkgs.devoRust;
+              edition = cargoPackage.edition;
+            };
           };
         in
         {
-          formatter = pkgs.writeShellScriptBin "fmt" ''
-            #!/usr/bin/env bash
-            set -euxo pipefail -o posix
-            exec ${pkgs.nix}/bin/nix develop --command cargo fmt "$@"
-          '';
+          formatter = treefmtEval.config.build.wrapper;
+
+          checks.formatting = treefmtEval.config.build.check inputs.self;
 
           packages.default = pkgs.rustPlatform.buildRustPackage {
             pname = "devo";
-            version = "0.1.0";
+            version = cargoPackage.version;
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
             # The e2e tests need a tmux server and /usr/bin/env, which the build sandbox lacks.

@@ -9,6 +9,13 @@ on:
     - cron: "0 6 * * 1"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -43,7 +50,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-cargo-clippy-
             ${{ runner.os }}-cargo-
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
   test:
     name: Test
@@ -93,8 +100,8 @@ jobs:
       - name: Install distribution tmux (Linux)
         if: github.event_name == 'schedule'
         run: sudo apt-get update && sudo apt-get install -y tmux
-      - run: cargo check --all-features
-      - run: cargo test --all-features
+      - run: cargo check --locked --all-features
+      - run: cargo test --locked --all-features
 
   coverage:
     name: Code Coverage
@@ -127,8 +134,8 @@ jobs:
       - name: Install distribution tmux (Linux)
         if: github.event_name == 'schedule'
         run: sudo apt-get update && sudo apt-get install -y tmux
-      - run: cargo install cargo-llvm-cov
-      - run: cargo llvm-cov --all-features --lcov --output-path lcov.info
+      - run: cargo install --locked cargo-llvm-cov
+      - run: cargo llvm-cov --locked --all-features --lcov --output-path lcov.info
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: coverage-report

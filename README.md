@@ -76,7 +76,6 @@ new-session -> capture root pane id
 editor uses root pane
 split down from editor -> logs pane
 send-keys to editor and logs
-select-pane editor
 ```
 
 ### advanced example
@@ -165,7 +164,7 @@ devo session stop-session --session-name my-worktree
 | `session stop-session` | `--file`, `--session-name` | `SessionName`, `Stopped` |
 
 `--file` defaults to `devo.yaml` and requires a `.yaml` or `.yml` extension (other extensions exit with `252` before the file is read). Booleans take `--flag` / `--no-flag`.
-A value starting with `file://` is read from that file (`file:///dev/stdin` reads standard input).
+A value starting with `file://` is read from that file (`file:///dev/stdin` reads standard input); one final line break is dropped.
 
 Global options: `--output json|text|table` (default `json`), `--debug`, `--version`.
 `help` works at every level: `devo help`, `devo session help`, `devo session start-session help`.
@@ -174,7 +173,7 @@ Exit codes: `0` success, `252` invalid command line or parameter, `254` failure 
 
 `validate-config` checks YAML, session-template syntax, and the pane graph, then lists tasks in execution order with their effective pane placements. It does not resolve environment variables, run hooks or pane commands, or contact tmux. Use `--strict` to catch unknown top-level or task keys such as a misspelled `pane`; otherwise unknown keys are ignored for compatibility.
 
-`generate-session-script` returns the generated shell script; `--output text` prints it as is. `start-session` runs the script with `bash` and then prints its result. Without `--attach`, the output of the script goes to stderr so that stdout carries only the result. With `--attach` or `--attach-or-create` the terminal is handed to tmux and the result is printed after you detach.
+`generate-session-script` returns the generated shell script; `--output text` prints it as is. `start-session` runs the script with `bash` and then prints its result. Without `--attach`, the output of the script goes to stderr so that stdout carries only the result. With `--attach` or `--attach-or-create` the terminal is handed to tmux and the result is printed after you detach. When creating the session or its panes fails, the script removes the new session; a failing `hook_session_started` leaves it running.
 
 `--session-name` overrides the `session` value from `devo.yaml`. This is intended for external tools that need to choose deterministic tmux session names per worktree or task. An empty value (`--session-name ""`) exits with `252`.
 
@@ -186,9 +185,17 @@ When `inherit_env`, `--inherit-all-env` or `hook_session_closed` is used, the se
 
 Devo stores the key in the session option `@devo_session_key` and uses that key to find its sessions. It falls back to the exact tmux name only for sessions with no Devo key. tmux changes dots and colons to underscores in displayed names. When that display name is already in use by a different session, Devo lets tmux choose a display name and continues to use the original logical name for start, describe and stop. Session names may include spaces, quotes, `/`, `.`, `:` or backslashes, but must not contain control characters.
 
-`describe-session` reports whether the tmux session exists (`Exists`; a missing session is not an error), the configured tasks, and the current tmux panes. Devo stores each task id in the pane-local tmux option `@devo_task_id` when creating panes, so external tools can correlate panes with tasks (`Panes[].TaskId`).
+`describe-session` reports whether the tmux session exists (`Exists`; a missing session is not an error), the configured tasks, and the current tmux panes in all windows of the session (`Panes[].PaneIndex` is relative to its window). Devo stores each task id in the pane-local tmux option `@devo_task_id` when creating panes, so external tools can correlate panes with tasks (`Panes[].TaskId`).
 
 `stop-session` kills the session and exits with `254` when the session does not exist.
+
+## development
+
+```sh
+make lint   # cargo fmt --check and clippy with warnings denied
+make test   # unit and e2e tests; the e2e tests need tmux on PATH
+make fmt    # format the Rust and Nix files
+```
 
 ## Release
 

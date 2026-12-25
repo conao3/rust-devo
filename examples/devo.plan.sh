@@ -10,7 +10,7 @@ if [ -z "$DEVO_SESSION_KEY" ]; then
   echo "devo: the session name is empty" >&2
   exit 1
 fi
-DEVO_TMUX_SESSIONS="$(tmux list-sessions -F '#{session_id}	#{@devo_session_key}	#{session_name}' 2>/dev/null || true)"
+DEVO_TMUX_SESSIONS="$(tmux -u list-sessions -F '#{session_id}	#{@devo_session_key}	#{session_name}' 2>/dev/null || true)"
 DEVO_EXISTING_SESSION_ID="$(printf '%s\n' "$DEVO_TMUX_SESSIONS" | DEVO_SESSION_NAME="$SESSION_NAME" awk -F '\t' -v key="$DEVO_SESSION_KEY" '$2 "" == key "" { id = $1; exit } $2 == "" && $3 "" == ENVIRON["DEVO_SESSION_NAME"] "" && named == "" { named = $1 } END { if (id != "") print id; else if (named != "") print named }')"
 if [ -n "$DEVO_EXISTING_SESSION_ID" ]; then
   echo "devo: tmux session already exists: $SESSION_NAME" >&2
@@ -40,16 +40,19 @@ if [ -L "$DEVO_SESSION_DIR" ] || { [ -e "$DEVO_SESSION_DIR" ] && [ ! -O "$DEVO_S
 fi
 # tmux normalizes dots and colons in session names to underscores.
 # Use a tmux-assigned name when that display name is already in use.
+# new-session expands its name as a format, so each # is doubled.
 DEVO_TMUX_NAME="$(printf '%s' "$SESSION_NAME" | tr '.:' '__')"
 if printf '%s\n' "$DEVO_TMUX_SESSIONS" | DEVO_TMUX_NAME="$DEVO_TMUX_NAME" awk -F '\t' '$3 "" == ENVIRON["DEVO_TMUX_NAME"] "" { found = 1 } END { exit !found }'; then
   DEVO_SESSION_ID="$(tmux new-session -d -P -F '#{session_id}')"
 else
-  DEVO_SESSION_ID="$(tmux new-session -d -s "$SESSION_NAME" -P -F '#{session_id}')"
+  DEVO_SESSION_ID="$(tmux new-session -d -s "${SESSION_NAME//\#/##}" -P -F '#{session_id}')"
 fi
+# Until the panes are ready, a failure removes the new session.
+trap 'tmux kill-session -t "$DEVO_SESSION_ID" || true' EXIT
 tmux set-option -t "$DEVO_SESSION_ID" @devo_session_key "$DEVO_SESSION_KEY"
 rm -rf -- "$DEVO_SESSION_DIR"
 mkdir -m 700 "$DEVO_SESSION_DIR"
-trap 'rm -rf -- "$DEVO_SESSION_DIR"' EXIT
+trap 'rm -rf -- "$DEVO_SESSION_DIR"; tmux kill-session -t "$DEVO_SESSION_ID" || true' EXIT
 {
   set +x
   DEVO_ENV_SNAPSHOT="$DEVO_SESSION_DIR/env.sh"
@@ -90,18 +93,18 @@ chmod +x "$DEVO_SESSION_CLEANUP_SCRIPT"
 DEVO_HOOK_COMMAND="'$(printf '%s' "$DEVO_SESSION_CLEANUP_SCRIPT" | sed -e "s/'/'\\\\''/g" -e 's/#/##/g')' '#{hook_session}'"
 DEVO_HOOK_COMMAND="run-shell '$(printf '%s' "$DEVO_HOOK_COMMAND" | sed "s/'/'\\\\''/g")'"
 tmux set-hook -g "session-closed[$DEVO_HOOK_INDEX]" "$DEVO_HOOK_COMMAND"
-trap - EXIT
+trap 'tmux kill-session -t "$DEVO_SESSION_ID" || true' EXIT
 ROOT_PANE="$(tmux list-panes -t "$DEVO_SESSION_ID" -F '#{pane_id}' | head -n1)"
 PANE_BACKEND="$ROOT_PANE"
-tmux select-pane -t "${PANE_BACKEND}" -T 'backend'
 tmux set-option -p -t "${PANE_BACKEND}" @devo_task_id 'backend'
+tmux select-pane -t "${PANE_BACKEND}" -T '#{@devo_task_id}'
 tmux send-keys -t "${PANE_BACKEND}" -l -- "$DEVO_ENV_SOURCE"
 tmux send-keys -t "${PANE_BACKEND}" Enter
 tmux send-keys -t "${PANE_BACKEND}" -l -- '$DEV_CMD make start-backend-dev'
 tmux send-keys -t "${PANE_BACKEND}" Enter
 PANE_REPL="$(tmux split-window -t "${PANE_BACKEND}" -h -P -F '#{pane_id}')"
-tmux select-pane -t "${PANE_REPL}" -T 'repl'
 tmux set-option -p -t "${PANE_REPL}" @devo_task_id 'repl'
+tmux select-pane -t "${PANE_REPL}" -T '#{@devo_task_id}'
 tmux send-keys -t "${PANE_REPL}" -l -- "$DEVO_ENV_SOURCE"
 tmux send-keys -t "${PANE_REPL}" Enter
 tmux send-keys -t "${PANE_REPL}" -l -- '$DEV_CMD make -C backend repl NREPL_HOST='"'"'${BIND_IP}'"'"''
@@ -109,26 +112,27 @@ tmux send-keys -t "${PANE_REPL}" Enter
 tmux send-keys -t "${PANE_REPL}" -l -- '(go)'
 tmux send-keys -t "${PANE_REPL}" Enter
 PANE_FRONTEND="$(tmux split-window -t "${PANE_BACKEND}" -v -P -F '#{pane_id}')"
-tmux select-pane -t "${PANE_FRONTEND}" -T 'frontend'
 tmux set-option -p -t "${PANE_FRONTEND}" @devo_task_id 'frontend'
+tmux select-pane -t "${PANE_FRONTEND}" -T '#{@devo_task_id}'
 tmux send-keys -t "${PANE_FRONTEND}" -l -- "$DEVO_ENV_SOURCE"
 tmux send-keys -t "${PANE_FRONTEND}" Enter
 tmux send-keys -t "${PANE_FRONTEND}" -l -- '$DEV_CMD $DEV_FRONTEND'
 tmux send-keys -t "${PANE_FRONTEND}" Enter
 PANE_KINTONE_JS="$(tmux split-window -t "${PANE_FRONTEND}" -v -P -F '#{pane_id}')"
-tmux select-pane -t "${PANE_KINTONE_JS}" -T 'kintone_js'
 tmux set-option -p -t "${PANE_KINTONE_JS}" @devo_task_id 'kintone_js'
+tmux select-pane -t "${PANE_KINTONE_JS}" -T '#{@devo_task_id}'
 tmux send-keys -t "${PANE_KINTONE_JS}" -l -- "$DEVO_ENV_SOURCE"
 tmux send-keys -t "${PANE_KINTONE_JS}" Enter
 tmux send-keys -t "${PANE_KINTONE_JS}" -l -- '$DEV_CMD $DEV_KINTONE_JS'
 tmux send-keys -t "${PANE_KINTONE_JS}" Enter
 PANE_COMPOSE="$(tmux split-window -t "${PANE_REPL}" -v -P -F '#{pane_id}')"
-tmux select-pane -t "${PANE_COMPOSE}" -T 'compose'
 tmux set-option -p -t "${PANE_COMPOSE}" @devo_task_id 'compose'
+tmux select-pane -t "${PANE_COMPOSE}" -T '#{@devo_task_id}'
 tmux send-keys -t "${PANE_COMPOSE}" -l -- "$DEVO_ENV_SOURCE"
 tmux send-keys -t "${PANE_COMPOSE}" Enter
 tmux send-keys -t "${PANE_COMPOSE}" -l -- 'env UID=$(id -u) GID=$(id -g) HOST_IP='"'"'${BIND_IP}'"'"' docker compose -p $COMPOSE_PROJECT_NAME up'
 tmux send-keys -t "${PANE_COMPOSE}" Enter
+trap - EXIT
 # hook_session_started runs once after panes and task commands are started.
 export SESSION_NAME
 echo started "$SESSION_NAME"

@@ -102,3 +102,31 @@ focus: editor
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn closed_or_full_stdout_does_not_panic() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_devo"));
+        command
+            .args(["session", "validate-config", "--file"])
+            .arg(manifest_dir.join("examples/devo.yaml"));
+        command
+    };
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = command().stdout(writer).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+
+    if cfg!(target_os = "linux") {
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let out = command().stdout(full).output().unwrap();
+        assert_eq!(out.status.code(), Some(255));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("failed to write the result"));
+    }
+}

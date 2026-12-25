@@ -63,5 +63,5 @@ jobs:
       - name: Install distribution tmux (macOS)
         if: github.event_name == 'schedule'
         run: brew install tmux
-      - run: cargo check --all-features
-      - run: cargo test --all-features
+      - run: cargo check --locked --all-features
+      - run: cargo test --locked --all-features

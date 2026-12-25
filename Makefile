@@ -1,6 +1,6 @@
 .PHONY: help
 help:
-	@printf '%s\n' 'targets: build check test plan run fmt'
+	@printf '%s\n' 'targets: build check test lint plan run fmt'
 
 .PHONY: build
 build:
@@ -13,6 +13,11 @@ check:
 .PHONY: test
 test:
 	cargo test
+
+.PHONY: lint
+lint:
+	cargo fmt --check
+	cargo clippy --all-targets --all-features -- -D warnings
 
 .PHONY: plan
 plan:

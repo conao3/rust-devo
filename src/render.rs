@@ -147,7 +147,11 @@ fn width(text: &str) -> usize {
             | 0xF900..=0xFAFF
             | 0xFE30..=0xFE4F
             | 0xFF00..=0xFF60
-            | 0xFFE0..=0xFFE6 => 2,
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1F64F
+            | 0x1F680..=0x1F6FF
+            | 0x1F900..=0x1F9FF
+            | 0x20000..=0x3FFFD => 2,
             _ => 1,
         })
         .sum()
@@ -195,6 +199,12 @@ mod tests {
             text(&value),
             "2026-08-31\nDUETASKS\ta\nNEXTDATES\t2026-08-31"
         );
+    }
+
+    #[test]
+    fn width_counts_emoji_and_supplementary_ideographs_as_two_columns() {
+        assert_eq!(width("a\u{1F680}"), 3);
+        assert_eq!(width("\u{20BB7}"), 2);
     }
 
     #[test]
