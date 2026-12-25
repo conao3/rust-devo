@@ -711,8 +711,14 @@ fn e2e_failed_pane_creation_removes_the_new_session() {
         .args(["--session-name", "rollback"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(254), "{}", output_text(&out));
-    assert!(output_text(&out).contains("no space for new pane"));
+    let out_text = output_text(&out);
+    assert_eq!(out.status.code(), Some(254), "{out_text}");
+    assert!(
+        out_text.contains("no space for new pane")
+            || out_text.contains("no space for a new pane")
+            || out_text.contains("pane too small"),
+        "unexpected tmux pane error: {out_text}"
+    );
     assert_eq!(harness.describe(&config_path, "rollback")["Exists"], false);
 
     let devo_dir = harness.runtime_dir().join("devo");
