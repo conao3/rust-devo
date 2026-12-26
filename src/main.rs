@@ -54,7 +54,6 @@ enum Kind {
 struct Param {
     name: &'static str,
     kind: Kind,
-    required: bool,
     default: Option<&'static str>,
     help: &'static str,
 }
@@ -75,7 +74,6 @@ struct Operation {
 const FILE: Param = Param {
     name: "file",
     kind: Kind::Text,
-    required: false,
     default: Some("devo.yaml"),
     help: "Path to the devo config file (.yaml/.yml)",
 };
@@ -83,7 +81,6 @@ const FILE: Param = Param {
 const SESSION_NAME: Param = Param {
     name: "session-name",
     kind: Kind::Text,
-    required: false,
     default: None,
     help: "tmux session name; overrides `session` in the config and the SESSION_NAME environment variable",
 };
@@ -91,7 +88,6 @@ const SESSION_NAME: Param = Param {
 const INHERIT_ALL_ENV: Param = Param {
     name: "inherit-all-env",
     kind: Kind::Flag,
-    required: false,
     default: None,
     help: "Snapshot every environment variable of the launching process for the panes",
 };
@@ -111,7 +107,6 @@ const OPERATIONS: &[Operation] = &[
             Param {
                 name: "strict",
                 kind: Kind::Flag,
-                required: false,
                 default: None,
                 help: "Reject unknown configuration keys in addition to structural errors",
             },
@@ -135,14 +130,12 @@ const OPERATIONS: &[Operation] = &[
             Param {
                 name: "attach",
                 kind: Kind::Flag,
-                required: false,
                 default: None,
                 help: "Attach to the tmux session after creating it",
             },
             Param {
                 name: "attach-or-create",
                 kind: Kind::Flag,
-                required: false,
                 default: None,
                 help: "Attach to the session when it exists; otherwise create it and attach",
             },
@@ -235,7 +228,7 @@ impl Operation {
         command
     }
 
-    fn params(&self, matches: &ArgMatches) -> Result<Params> {
+    fn params(&self, matches: &ArgMatches) -> Params {
         let mut values = Map::new();
         for param in self.params {
             let key = pascal_case(param.name);
@@ -256,23 +249,17 @@ impl Operation {
             if !values.contains_key(&key) {
                 if let Some(default) = param.default {
                     values.insert(key, Value::String(default.to_owned()));
-                } else if param.required {
-                    return Err(Failure::Usage(format!(
-                        "missing required parameter --{}",
-                        param.name
-                    )));
                 }
             }
         }
-        Ok(Params(values))
+        Params(values)
     }
 }
 
 fn param_help(param: &Param) -> String {
-    match (param.required, param.default) {
-        (true, _) => format!("{} (required)", param.help),
-        (false, Some(default)) => format!("{} [default: {default}]", param.help),
-        (false, None) => param.help.to_owned(),
+    match param.default {
+        Some(default) => format!("{} [default: {default}]", param.help),
+        None => param.help.to_owned(),
     }
 }
 
@@ -405,7 +392,7 @@ fn execute(matches: &ArgMatches) -> Result<String> {
         .find(|operation| operation.group == group && operation.name == name)
         .ok_or_else(|| Failure::Other(format!("operation `{group} {name}` is not defined")))?;
     let debug = leaf.get_flag("debug");
-    let params = operation.params(leaf)?;
+    let params = operation.params(leaf);
     if debug {
         eprintln!("debug: operation: {group} {name}");
         eprintln!("debug: parameters: {}", Value::Object(params.0.clone()));
@@ -481,6 +468,7 @@ struct StopSessionOutput {
 
 fn validate_config_command(params: &Params) -> Result<Value> {
     let cfg = params.config()?;
+    let indices = task_indices(&cfg);
     let tasks = topo_sort(&cfg)
         .and_then(|tasks| {
             tasks
@@ -488,7 +476,7 @@ fn validate_config_command(params: &Params) -> Result<Value> {
                 .map(|task| {
                     Ok(TaskStatus {
                         task_id: task.id.clone(),
-                        pane: effective_pane_string(&cfg, task)?,
+                        pane: effective_pane_string(&cfg, indices[task.id.as_str()])?,
                     })
                 })
                 .collect()
@@ -864,8 +852,8 @@ fn validate_config(cfg: &Config) -> anyhow::Result<()> {
     }
 
     let mut root_count = 0;
-    for t in &cfg.tasks {
-        match effective_pane_spec(cfg, t).with_context(|| format!("task {:?}: pane", t.id))? {
+    for (idx, t) in cfg.tasks.iter().enumerate() {
+        match effective_pane_spec(cfg, idx).with_context(|| format!("task {:?}: pane", t.id))? {
             PaneSpec::Root => root_count += 1,
             PaneSpec::RightOf(ref base) | PaneSpec::DownOf(ref base) => {
                 if !ids.contains_key(base) {
@@ -889,25 +877,26 @@ fn validate_config(cfg: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn effective_pane_spec(cfg: &Config, task: &Task) -> anyhow::Result<PaneSpec> {
-    if let Some(pane) = &task.pane {
-        return parse_pane_spec(pane);
-    }
-
-    let idx = cfg
-        .tasks
+fn task_indices(cfg: &Config) -> HashMap<&str, usize> {
+    cfg.tasks
         .iter()
-        .position(|t| t.id == task.id)
-        .ok_or_else(|| anyhow!("unknown task {}", task.id))?;
-    if idx == 0 {
-        return Ok(PaneSpec::Root);
-    }
-
-    Ok(PaneSpec::DownOf(cfg.tasks[idx - 1].id.clone()))
+        .enumerate()
+        .map(|(idx, task)| (task.id.as_str(), idx))
+        .collect()
 }
 
-fn effective_pane_string(cfg: &Config, task: &Task) -> anyhow::Result<String> {
-    Ok(match effective_pane_spec(cfg, task)? {
+/// The pane of `cfg.tasks[idx]`. Without `pane`, the first task is the root
+/// and every other task goes below the one before it in the config.
+fn effective_pane_spec(cfg: &Config, idx: usize) -> anyhow::Result<PaneSpec> {
+    match (&cfg.tasks[idx].pane, idx) {
+        (Some(pane), _) => parse_pane_spec(pane),
+        (None, 0) => Ok(PaneSpec::Root),
+        (None, _) => Ok(PaneSpec::DownOf(cfg.tasks[idx - 1].id.clone())),
+    }
+}
+
+fn effective_pane_string(cfg: &Config, idx: usize) -> anyhow::Result<String> {
+    Ok(match effective_pane_spec(cfg, idx)? {
         PaneSpec::Root => "root".to_string(),
         PaneSpec::RightOf(base) => format!("right_of:{base}"),
         PaneSpec::DownOf(base) => format!("down_of:{base}"),
@@ -934,24 +923,21 @@ fn parse_pane_spec(s: &str) -> anyhow::Result<PaneSpec> {
 }
 
 fn topo_sort(cfg: &Config) -> anyhow::Result<Vec<Task>> {
-    let mut id_to_idx = HashMap::new();
-    for (i, t) in cfg.tasks.iter().enumerate() {
-        id_to_idx.insert(t.id.clone(), i);
-    }
+    let id_to_idx = task_indices(cfg);
 
     let n = cfg.tasks.len();
     let mut indeg = vec![0usize; n];
     let mut graph = vec![Vec::<usize>::new(); n];
 
-    for (i, task) in cfg.tasks.iter().enumerate() {
-        match effective_pane_spec(cfg, task)? {
+    for (i, degree) in indeg.iter_mut().enumerate() {
+        match effective_pane_spec(cfg, i)? {
             PaneSpec::Root => {}
             PaneSpec::RightOf(base) | PaneSpec::DownOf(base) => {
                 let &d = id_to_idx
-                    .get(&base)
+                    .get(base.as_str())
                     .ok_or_else(|| anyhow!("unknown pane reference {base}"))?;
                 graph[d].push(i);
-                indeg[i] += 1;
+                *degree += 1;
             }
         }
     }
@@ -1077,6 +1063,7 @@ fn push_lines(lines: &mut Vec<String>, block: &[&str]) {
 
 fn generate_script(cfg: &Config, opts: &RunOptions) -> anyhow::Result<String> {
     let tasks = topo_sort(cfg)?;
+    let indices = task_indices(cfg);
 
     let mut id_to_var = HashMap::<String, String>::new();
     for t in &cfg.tasks {
@@ -1208,7 +1195,7 @@ fn generate_script(cfg: &Config, opts: &RunOptions) -> anyhow::Result<String> {
             .ok_or_else(|| anyhow!("missing task var for {}", task.id))?
             .clone();
 
-        match effective_pane_spec(cfg, &task)? {
+        match effective_pane_spec(cfg, indices[task.id.as_str()])? {
             PaneSpec::Root => {
                 lines.push(format!("{}=\"$ROOT_PANE\"", this_var));
             }
@@ -1295,11 +1282,15 @@ fn session_status(cfg: &Config, session: Option<String>) -> Result<DescribeSessi
     let tasks = cfg
         .tasks
         .iter()
-        .map(|task| TaskStatus {
-            task_id: task.id.clone(),
-            pane: effective_pane_string(cfg, task).unwrap_or_else(|_| "<invalid>".to_string()),
+        .enumerate()
+        .map(|(idx, task)| {
+            Ok(TaskStatus {
+                task_id: task.id.clone(),
+                pane: effective_pane_string(cfg, idx)?,
+            })
         })
-        .collect();
+        .collect::<anyhow::Result<_>>()
+        .map_err(Failure::target)?;
 
     let Some(session_id) = find_tmux_session(&session_name)? else {
         return Ok(DescribeSessionOutput {
@@ -1471,13 +1462,9 @@ fn sanitize_var(id: &str) -> String {
 }
 
 fn validate_env_var_name(name: &str) -> anyhow::Result<()> {
-    if name.is_empty() {
+    let Some(first) = name.chars().next() else {
         bail!("inherit_env contains empty variable name");
-    }
-    let first = name
-        .chars()
-        .next()
-        .ok_or_else(|| anyhow!("inherit_env contains empty variable name"))?;
+    };
     if !(first.is_ascii_alphabetic() || first == '_') {
         bail!("invalid env variable name in inherit_env: {name}");
     }
@@ -1535,7 +1522,16 @@ mod tests {
             .iter()
             .find(|operation| operation.name == name)
             .expect("operation");
-        let params = operation.params(leaf).expect("params");
+        let params = operation.params(leaf);
+        assert_eq!(
+            Value::Object(params.0.clone()),
+            serde_json::json!({
+                "File": "devo.yaml",
+                "SessionName": "from-flag",
+                "Attach": false,
+                "InheritAllEnv": true
+            })
+        );
         assert_eq!(params.optional_text("session-name"), Some("from-flag"));
         assert_eq!(params.optional_text("file"), Some("devo.yaml"));
         assert!(!params.flag("attach"));
@@ -1674,43 +1670,35 @@ mod tests {
 
     #[test]
     fn inherit_all_env_snapshots_launcher_environment_except_shell_specific_names() {
-        with_env("DEVO_TEST_INHERIT_ALL", Some("1"), || {
-            let cfg = single_task_config(vec!["APP_ROOT".to_string()]);
+        let cfg = single_task_config(vec!["APP_ROOT".to_string()]);
 
-            let script = generate_script(&cfg, &inherit_all_env_opts()).expect("script");
+        let script = generate_script(&cfg, &inherit_all_env_opts()).expect("script");
 
-            assert!(script.contains(
-                "printf 'export %s=%q\\n' 'APP_ROOT' \"${APP_ROOT-}\" >> \"$DEVO_ENV_SNAPSHOT\""
-            ));
-            assert!(script.contains(
-                "printf 'export %s=%q\\n' 'DEVO_TEST_INHERIT_ALL' \"${DEVO_TEST_INHERIT_ALL-}\" >> \"$DEVO_ENV_SNAPSHOT\""
-            ));
-            assert!(script.contains(
-                "printf 'export %s=%q\\n' 'PATH' \"${PATH-}\" >> \"$DEVO_ENV_SNAPSHOT\""
-            ));
-            for name in INHERIT_ALL_ENV_EXCLUDE {
-                assert!(!script.contains(&format!("printf 'export %s=%q\\n' '{name}' ")));
-            }
-            assert_eq!(
-                script
-                    .matches("printf 'export %s=%q\\n' 'APP_ROOT' ")
-                    .count(),
-                1
-            );
-            assert!(script.contains("tmux send-keys -t \"${PANE_APP}\" -l -- \"$DEVO_ENV_SOURCE\""));
-        });
+        assert!(script.contains(
+            "printf 'export %s=%q\\n' 'APP_ROOT' \"${APP_ROOT-}\" >> \"$DEVO_ENV_SNAPSHOT\""
+        ));
+        assert!(script
+            .contains("printf 'export %s=%q\\n' 'PATH' \"${PATH-}\" >> \"$DEVO_ENV_SNAPSHOT\""));
+        for name in INHERIT_ALL_ENV_EXCLUDE {
+            assert!(!script.contains(&format!("printf 'export %s=%q\\n' '{name}' ")));
+        }
+        assert_eq!(
+            script
+                .matches("printf 'export %s=%q\\n' 'APP_ROOT' ")
+                .count(),
+            1
+        );
+        assert!(script.contains("tmux send-keys -t \"${PANE_APP}\" -l -- \"$DEVO_ENV_SOURCE\""));
     }
 
     #[test]
     fn inherit_all_env_is_off_by_default() {
-        with_env("DEVO_TEST_INHERIT_OFF", Some("1"), || {
-            let cfg = single_task_config(Vec::new());
+        let cfg = single_task_config(Vec::new());
 
-            let script = generate_script(&cfg, &run_opts()).expect("script");
+        let script = generate_script(&cfg, &run_opts()).expect("script");
 
-            assert!(!script.contains("DEVO_TEST_INHERIT_OFF"));
-            assert!(!script.contains("DEVO_ENV_SNAPSHOT"));
-        });
+        assert!(!script.contains("'PATH'"));
+        assert!(!script.contains("DEVO_ENV_SNAPSHOT"));
     }
 
     #[test]
@@ -1747,75 +1735,44 @@ mod tests {
         ));
     }
 
-    fn with_env<F: FnOnce()>(key: &str, value: Option<&str>, f: F) {
-        let prev = std::env::var(key).ok();
-        match value {
-            Some(v) => unsafe { std::env::set_var(key, v) },
-            None => unsafe { std::env::remove_var(key) },
-        }
-        f();
-        match prev {
-            Some(v) => unsafe { std::env::set_var(key, v) },
-            None => unsafe { std::env::remove_var(key) },
-        }
+    /// Expands `input` with only `vars` set, without touching the process environment.
+    fn expand(input: &str, vars: &[(&str, &str)]) -> String {
+        Template::parse(input).unwrap().resolve(&|name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+                .unwrap_or_default()
+        })
+    }
+
+    #[test]
+    fn expand_env_vars_reads_the_process_environment() {
+        let path = std::env::var("PATH").expect("PATH");
+        assert!(!path.is_empty());
+        assert_eq!(expand_env_vars("${PATH}").unwrap(), path);
     }
 
     #[test]
     fn expand_env_vars_supports_plain_and_braced_names() {
-        with_env("DEVO_TEST_SESSION_PLAIN", Some("hello"), || {
-            assert_eq!(
-                expand_env_vars("pre-$DEVO_TEST_SESSION_PLAIN-post").unwrap(),
-                "pre-hello-post"
-            );
-            assert_eq!(
-                expand_env_vars("pre-${DEVO_TEST_SESSION_PLAIN}-post").unwrap(),
-                "pre-hello-post"
-            );
-        });
+        let vars = [("PLAIN", "hello")];
+        assert_eq!(expand("pre-$PLAIN-post", &vars), "pre-hello-post");
+        assert_eq!(expand("pre-${PLAIN}-post", &vars), "pre-hello-post");
     }
 
     #[test]
     fn expand_env_vars_supports_default_form() {
-        with_env("DEVO_TEST_SLUG_DEFAULT", None, || {
-            assert_eq!(
-                expand_env_vars("rust-${DEVO_TEST_SLUG_DEFAULT:-fallback}").unwrap(),
-                "rust-fallback"
-            );
-        });
-        with_env("DEVO_TEST_SLUG_DEFAULT", Some(""), || {
-            assert_eq!(
-                expand_env_vars("rust-${DEVO_TEST_SLUG_DEFAULT:-fallback}").unwrap(),
-                "rust-fallback"
-            );
-        });
-        with_env("DEVO_TEST_SLUG_DEFAULT", Some("worktree"), || {
-            assert_eq!(
-                expand_env_vars("rust-${DEVO_TEST_SLUG_DEFAULT:-fallback}").unwrap(),
-                "rust-worktree"
-            );
-        });
+        let input = "rust-${SLUG:-fallback}";
+        assert_eq!(expand(input, &[]), "rust-fallback");
+        assert_eq!(expand(input, &[("SLUG", "")]), "rust-fallback");
+        assert_eq!(expand(input, &[("SLUG", "worktree")]), "rust-worktree");
     }
 
     #[test]
     fn expand_env_vars_supports_alternate_form() {
-        with_env("DEVO_TEST_SLUG_ALT", None, || {
-            assert_eq!(
-                expand_env_vars("rust-sa${DEVO_TEST_SLUG_ALT:+-$DEVO_TEST_SLUG_ALT}").unwrap(),
-                "rust-sa"
-            );
-        });
-        with_env("DEVO_TEST_SLUG_ALT", Some(""), || {
-            assert_eq!(
-                expand_env_vars("rust-sa${DEVO_TEST_SLUG_ALT:+-suffix}").unwrap(),
-                "rust-sa"
-            );
-        });
-        with_env("DEVO_TEST_SLUG_ALT", Some("feature"), || {
-            assert_eq!(
-                expand_env_vars("rust-sa${DEVO_TEST_SLUG_ALT:+-suffix}").unwrap(),
-                "rust-sa-suffix"
-            );
-        });
+        assert_eq!(expand("rust-sa${SLUG:+-$SLUG}", &[]), "rust-sa");
+        let input = "rust-sa${SLUG:+-suffix}";
+        assert_eq!(expand(input, &[("SLUG", "")]), "rust-sa");
+        assert_eq!(expand(input, &[("SLUG", "feature")]), "rust-sa-suffix");
     }
 
     #[test]
@@ -1826,37 +1783,20 @@ mod tests {
 
     #[test]
     fn expand_env_vars_expands_nested_variables_inside_default_and_alt() {
-        with_env("DEVO_TEST_SLUG_NESTED", Some("nested"), || {
-            with_env("DEVO_TEST_SLUG_EMPTY", None, || {
-                assert_eq!(
-                    expand_env_vars(
-                        "rust-${DEVO_TEST_SLUG_EMPTY:-pre-$DEVO_TEST_SLUG_NESTED-post}"
-                    )
-                    .unwrap(),
-                    "rust-pre-nested-post"
-                );
-                assert_eq!(
-                    expand_env_vars("rust-${DEVO_TEST_SLUG_NESTED:+-$DEVO_TEST_SLUG_NESTED}")
-                        .unwrap(),
-                    "rust--nested"
-                );
-            });
-        });
+        let vars = [("NESTED", "nested")];
+        assert_eq!(
+            expand("rust-${EMPTY:-pre-$NESTED-post}", &vars),
+            "rust-pre-nested-post"
+        );
+        assert_eq!(expand("rust-${NESTED:+-$NESTED}", &vars), "rust--nested");
     }
 
     #[test]
     fn resolve_session_name_rejects_empty_result() {
-        with_env("DEVO_TEST_EMPTY_SLUG", None, || {
-            let cfg = Config {
-                session: Some("${DEVO_TEST_EMPTY_SLUG}".to_string()),
-                hook_session_closed: None,
-                hook_session_started: None,
-                inherit_env: Vec::new(),
-                tasks: Vec::new(),
-                focus: None,
-            };
-            assert!(resolve_session_name(&cfg, None).is_err());
-        });
+        let mut cfg = single_task_config(Vec::new());
+        cfg.session = Some("${DEVO_TEST_EMPTY_SLUG:+}".to_string());
+        let err = resolve_session_name(&cfg, None).unwrap_err();
+        assert_eq!(err.to_string(), "resolved session name is empty");
     }
 
     #[test]
@@ -1937,48 +1877,12 @@ mod tests {
 
     #[test]
     fn env_snapshot_values_are_not_traced() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let unique = format!(
-            "devo-test-trace-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let temp_dir = std::env::temp_dir().join(unique);
-        let bin_dir = temp_dir.join("bin");
-        let runtime_dir = temp_dir.join("runtime");
-        fs::create_dir_all(&bin_dir).expect("create bin dir");
-        fs::create_dir_all(&runtime_dir).expect("create runtime dir");
-
-        let stub_tmux = bin_dir.join("tmux");
-        fs::write(&stub_tmux, stub_tmux_script()).expect("write stub tmux");
-        fs::set_permissions(&stub_tmux, fs::Permissions::from_mode(0o755))
-            .expect("chmod stub tmux");
-
         let cfg = single_task_config(vec!["DEVO_TEST_SECRET".to_string()]);
         let script = generate_script(&cfg, &run_opts()).expect("script");
-        let script_path = temp_dir.join("session.sh");
-        fs::write(&script_path, &script).expect("write script");
-
         let sentinel = "devo-sentinel-marker-9f3a7c2e";
-        let path_env = format!(
-            "{}:{}",
-            bin_dir.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let output = Process::new("bash")
-            .args(["-eux", "-o", "pipefail", "-o", "posix"])
-            .arg(&script_path)
-            .env("PATH", path_env)
-            .env("XDG_RUNTIME_DIR", &runtime_dir)
-            .env("DEVO_TEST_SECRET", sentinel)
-            .output()
-            .expect("run generated script");
-
-        let _ = fs::remove_dir_all(&temp_dir);
+        let output = StubRun::new().run(&script, |command| {
+            command.env("DEVO_TEST_SECRET", sentinel);
+        });
 
         assert!(
             output.status.success(),
@@ -2128,53 +2032,17 @@ mod tests {
 
     #[test]
     fn expand_env_vars_supports_nested_default_braces() {
-        with_env("DEVO_TEST_NESTED_DEF_A", None, || {
-            with_env("DEVO_TEST_NESTED_DEF_B", None, || {
-                assert_eq!(
-                    expand_env_vars("app-${DEVO_TEST_NESTED_DEF_A:-${DEVO_TEST_NESTED_DEF_B:-x}}")
-                        .unwrap(),
-                    "app-x"
-                );
-            });
-            with_env("DEVO_TEST_NESTED_DEF_B", Some("b"), || {
-                assert_eq!(
-                    expand_env_vars("app-${DEVO_TEST_NESTED_DEF_A:-${DEVO_TEST_NESTED_DEF_B:-x}}")
-                        .unwrap(),
-                    "app-b"
-                );
-            });
-        });
-        with_env("DEVO_TEST_NESTED_DEF_A", Some("a"), || {
-            with_env("DEVO_TEST_NESTED_DEF_B", Some("b"), || {
-                assert_eq!(
-                    expand_env_vars("app-${DEVO_TEST_NESTED_DEF_A:-${DEVO_TEST_NESTED_DEF_B:-x}}")
-                        .unwrap(),
-                    "app-a"
-                );
-            });
-        });
+        let input = "app-${A:-${B:-x}}";
+        assert_eq!(expand(input, &[]), "app-x");
+        assert_eq!(expand(input, &[("B", "b")]), "app-b");
+        assert_eq!(expand(input, &[("A", "a"), ("B", "b")]), "app-a");
     }
 
     #[test]
     fn expand_env_vars_supports_nested_alternate_with_default() {
-        with_env("DEVO_TEST_NESTED_ALT_A", None, || {
-            with_env("DEVO_TEST_NESTED_ALT_B", None, || {
-                assert_eq!(
-                    expand_env_vars("${DEVO_TEST_NESTED_ALT_A:+${DEVO_TEST_NESTED_ALT_B:-x}}")
-                        .unwrap(),
-                    ""
-                );
-            });
-        });
-        with_env("DEVO_TEST_NESTED_ALT_A", Some("1"), || {
-            with_env("DEVO_TEST_NESTED_ALT_B", None, || {
-                assert_eq!(
-                    expand_env_vars("${DEVO_TEST_NESTED_ALT_A:+${DEVO_TEST_NESTED_ALT_B:-x}}")
-                        .unwrap(),
-                    "x"
-                );
-            });
-        });
+        let input = "${A:+${B:-x}}";
+        assert_eq!(expand(input, &[]), "");
+        assert_eq!(expand(input, &[("A", "1")]), "x");
     }
 
     #[test]
@@ -2246,16 +2114,11 @@ mod tests {
         ];
 
         for (input, envs) in cases {
-            let mut prev = Vec::new();
-            for (k, v) in *envs {
-                prev.push((*k, std::env::var(k).ok()));
-                match v {
-                    Some(val) => unsafe { std::env::set_var(k, val) },
-                    None => unsafe { std::env::remove_var(k) },
-                }
-            }
-
-            let rust_result = expand_env_vars(input);
+            let vars: Vec<_> = envs
+                .iter()
+                .filter_map(|(name, value)| value.map(|value| (*name, value)))
+                .collect();
+            let rust_result = expand(input, &vars);
 
             let mut cmd = Process::new("bash");
             let shell_word = Template::parse(input).unwrap().shell_word();
@@ -2272,20 +2135,9 @@ mod tests {
             }
             let bash_out = cmd.output().expect("run bash");
 
-            for (k, old) in prev {
-                match old {
-                    Some(val) => unsafe { std::env::set_var(k, val) },
-                    None => unsafe { std::env::remove_var(k) },
-                }
-            }
-
             assert!(bash_out.status.success(), "bash failed for {input}");
             let bash_str = String::from_utf8(bash_out.stdout).expect("utf8");
-            assert_eq!(
-                rust_result.unwrap_or_else(|e| panic!("rust failed for {input}: {e}")),
-                bash_str,
-                "mismatch for {input}"
-            );
+            assert_eq!(rust_result, bash_str, "mismatch for {input}");
         }
     }
 
@@ -2473,17 +2325,10 @@ mod tests {
             "script failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let entries: Vec<String> = fs::read_dir(stub.runtime_dir().join("devo"))
-            .expect("read devo dir")
-            .map(|entry| {
-                entry
-                    .expect("entry")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-        assert_eq!(entries, vec![session_key("feature/x")]);
+        assert_eq!(
+            entries_of(&stub.runtime_dir().join("devo")),
+            vec![session_key("feature/x")]
+        );
     }
 
     #[test]
@@ -2528,19 +2373,19 @@ mod tests {
 
     #[test]
     fn empty_session_name_is_refused_before_anything_is_created() {
-        with_env("DEVO_TEST_EMPTY_SESSION", None, || {
-            let mut cfg = single_task_config(vec!["DEVO_TEST_STUB_ENV".to_string()]);
-            cfg.session = Some("${DEVO_TEST_EMPTY_SESSION:-}".to_string());
-            let script = generate_script(&cfg, &run_opts()).expect("script");
+        let mut cfg = single_task_config(vec!["DEVO_TEST_STUB_ENV".to_string()]);
+        cfg.session = Some("${DEVO_TEST_EMPTY_SESSION:-}".to_string());
+        let script = generate_script(&cfg, &run_opts()).expect("script");
 
-            let stub = StubRun::new();
-            let output = stub.run(&script, |_| {});
-
-            assert!(!output.status.success());
-            assert!(String::from_utf8_lossy(&output.stderr).contains("session name is empty"));
-            assert!(!stub.tmux_calls().contains("new-session"));
-            assert!(!stub.runtime_dir().join("devo").exists());
+        let stub = StubRun::new();
+        let output = stub.run(&script, |command| {
+            command.env_remove("DEVO_TEST_EMPTY_SESSION");
         });
+
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("session name is empty"));
+        assert!(!stub.tmux_calls().contains("new-session"));
+        assert!(!stub.runtime_dir().join("devo").exists());
     }
 
     #[test]

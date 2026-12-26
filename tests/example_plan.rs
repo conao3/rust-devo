@@ -104,6 +104,30 @@ focus: editor
 }
 
 #[test]
+fn inherit_all_env_snapshots_the_environment_of_the_launching_process() {
+    let generate = |flags: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_devo"))
+            .args(["session", "generate-session-script", "--output", "text"])
+            .arg("--file")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/devo.yaml"))
+            .args(flags)
+            .env("DEVO_TEST_INHERIT_ALL", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(generate(&["--inherit-all-env"]).contains(
+        "printf 'export %s=%q\\n' 'DEVO_TEST_INHERIT_ALL' \"${DEVO_TEST_INHERIT_ALL-}\" >> \"$DEVO_ENV_SNAPSHOT\""
+    ));
+    assert!(!generate(&[]).contains("DEVO_TEST_INHERIT_ALL"));
+}
+
+#[test]
 fn closed_or_full_stdout_does_not_panic() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let command = || {

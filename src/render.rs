@@ -102,7 +102,7 @@ fn grid(title: Option<&str>, header: &[String], rows: &[Vec<String>]) -> String 
     let mut widths: Vec<usize> = header.iter().map(|cell| width(cell)).collect();
     for row in rows {
         for (index, cell) in row.iter().enumerate() {
-            widths[index] = widths[index].max(width(cell));
+            widths[index] = cell.split('\n').map(width).fold(widths[index], usize::max);
         }
     }
     let border = format!(
@@ -113,7 +113,7 @@ fn grid(title: Option<&str>, header: &[String], rows: &[Vec<String>]) -> String 
             .collect::<Vec<_>>()
             .join("+")
     );
-    let line = |cells: &[String]| {
+    let line = |cells: &[&str]| {
         format!(
             "|{}|",
             cells
@@ -129,10 +129,18 @@ fn grid(title: Option<&str>, header: &[String], rows: &[Vec<String>]) -> String 
         output.push(title.to_owned());
     }
     output.push(border.clone());
-    output.push(line(header));
+    output.push(line(&header.iter().map(String::as_str).collect::<Vec<_>>()));
     output.push(border.clone());
     for row in rows {
-        output.push(line(row));
+        let mut cells: Vec<_> = row.iter().map(|cell| cell.split('\n')).collect();
+        let height = row.iter().map(|cell| cell.split('\n').count()).max();
+        for _ in 0..height.unwrap_or(1) {
+            let physical: Vec<_> = cells
+                .iter_mut()
+                .map(|lines| lines.next().unwrap_or_default())
+                .collect();
+            output.push(line(&physical));
+        }
     }
     output.push(border);
     output.join("\n")
@@ -213,6 +221,15 @@ mod tests {
         assert_eq!(
             table(&value),
             "Tasks\n+------+-------+\n| Name | Order |\n+------+-------+\n| 日記 | 1     |\n| ab   | 2     |\n+------+-------+"
+        );
+    }
+
+    #[test]
+    fn table_keeps_every_line_of_a_multiline_cell_inside_the_borders() {
+        let value = json!([{"Name": "日記\n\nab\n", "Order": 1}, {"Name": "", "Order": 2}]);
+        assert_eq!(
+            table(&value),
+            "+------+-------+\n| Name | Order |\n+------+-------+\n| 日記 | 1     |\n|      |       |\n| ab   |       |\n|      |       |\n|      | 2     |\n+------+-------+"
         );
     }
 }
