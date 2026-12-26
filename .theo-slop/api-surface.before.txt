@@ -1,0 +1,25 @@
+devo 2.0.3 is a binary crate with no library target.
+Global options include --output json|text|table (default json), --debug, -h/--help and -V/--version.
+Trailing help is supported. Every operation accepts --file FILE (default devo.yaml, .yaml or .yml).
+Text parameters accept file://PATH and strip one final LF or CRLF.
+Operation flags accept --no- variants. The last setting wins.
+
+devo session validate-config [--strict]
+  Valid bool, Focus string|null, Tasks Task[] in execution order
+devo session generate-session-script [--session-name NAME] [--inherit-all-env]
+  Script string
+devo session start-session [--session-name NAME] [--attach] [--attach-or-create] [--inherit-all-env]
+  SessionName string, Created bool, Attached bool
+devo session describe-session [--session-name NAME]
+  SessionName string, Exists bool, Tasks Task[] in config order, Panes Pane[] across windows
+devo session stop-session [--session-name NAME]
+  SessionName string, Stopped bool
+
+Task fields are TaskId and Pane (strings).
+Pane fields are PaneId, PaneIndex, TaskId, Title, CurrentCommand, CurrentPath (strings) and Active (bool).
+YAML requires nonempty tasks with id and cmd (string or string list).
+Optional pane is root, right_of:ID or down_of:ID. Defaults are root then down_of the preceding task.
+Optional root keys are session, inherit_env, hook_session_started, hook_session_closed and focus.
+Name precedence is --session-name, session template, SESSION_NAME.
+Templates allow $VAR, ${VAR}, ${VAR:-default} and ${VAR:+alternate} with nesting.
+Exit codes are 0 success including broken pipe, 252 usage, 254 target failure and 255 other failure.

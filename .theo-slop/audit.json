@@ -1,0 +1,94 @@
+{
+  "base": "dcc9b0b961ceae41773379c015f7d703b5509a75",
+  "stage": 1,
+  "scope": [
+    "src/main.rs",
+    "src/render.rs",
+    "src/session_template.rs",
+    "tests/e2e.rs",
+    "tests/example_plan.rs",
+    "examples/devo.yaml",
+    "examples/devo.plan.sh"
+  ],
+  "notes": "No wholly vacuous test identified. The 25 and 50 ms sleeps in tests/e2e.rs are condition-driven polls with five-second deadlines. No fixed-delay or victim-process sleep is flagged.",
+  "findings": [
+    {
+      "id": 1,
+      "category": "Correctness",
+      "location": "src/main.rs:1750-1761,2248-2280",
+      "detail": "Tests mutate process-wide environment variables while the test harness runs other threads. Distinct names do not satisfy Unix set_var and remove_var safety requirements. A panic also skips restoration. Use Template::resolve with a map and set environment overrides on child commands."
+    },
+    {
+      "id": 2,
+      "category": "Test blind spot",
+      "location": "src/main.rs:1519-1544",
+      "detail": "The PascalCase parameter test reads through accessors using the same pascal_case conversion as insertion. An identity conversion on both sides passes the key check. Assert the raw SessionName and InheritAllEnv keys as well as the flag and default behavior."
+    },
+    {
+      "id": 3,
+      "category": "Test blind spot",
+      "location": "tests/e2e.rs:195-210,310-328,720-735",
+      "detail": "entries converts every read_dir failure to an empty list. A missing or unreadable devo directory can satisfy the empty-directory check. Require a successful read where the parent must persist."
+    },
+    {
+      "id": 4,
+      "category": "Duplicate work",
+      "location": "src/main.rs:484,868,888,892-907,947,1079",
+      "detail": "Validation sorts and clones the task graph, then validate-config and script generation sort it again. Default pane lookup also scans from the first task each time. Reuse the validated order and compute defaults by original index. Only the lookup change is timed in 10wh.md."
+    },
+    {
+      "id": 5,
+      "category": "Inactive paths",
+      "location": "src/main.rs:259-275,1300,1473-1481",
+      "detail": "All registered parameters have required=false. The required error and help branches have no current caller. Validated tasks cannot reach the <invalid> pane fallback. The empty-name guard also makes the subsequent missing-first-character error unreachable. Check intended extension points before simplifying."
+    },
+    {
+      "id": 6,
+      "category": "Redundant wrapper",
+      "location": "src/main.rs:679-694",
+      "detail": "RunOptions::new only assigns fields. Three positional booleans obscure which behavior each call selects. Named fields would make the call sites explicit."
+    },
+    {
+      "id": 7,
+      "category": "Duplicate logic",
+      "location": "src/main.rs:1215-1234",
+      "detail": "The RightOf and DownOf arms repeat the base lookup and split-window formatting. Only the orientation flag differs. Preserve both directions in the example plan."
+    },
+    {
+      "id": 8,
+      "category": "Duplicate fixture",
+      "location": "src/main.rs:1939-1990,2345-2405",
+      "detail": "The tracing test manually prepares a stub executable, runtime directory, PATH and Bash invocation already provided by StubRun. Keep the sentinel checks and supply the value through the configure callback."
+    },
+    {
+      "id": 9,
+      "category": "Duplicate lifecycle",
+      "location": "tests/e2e.rs:233-329,383-514",
+      "detail": "The two lifecycle paths repeat start, describe, pane checks, stop and cleanup polling. Preserve the distinct YAML session and CLI override cases when sharing the assertions."
+    },
+    {
+      "id": 10,
+      "category": "Repeated comments",
+      "location": "tests/e2e.rs:405,434,466,480,496",
+      "detail": "Numbered comments restate the commands, status assertions and cleanup deadline. The distinction between YAML and CLI session selection would explain the purpose of this case."
+    },
+    {
+      "id": 11,
+      "category": "Duplicate logic",
+      "location": "src/main.rs:1356-1361 and tests/e2e.rs:26-31",
+      "detail": "The integration session_key helper mirrors production byte formatting. Keep independent fixed hex expectations."
+    },
+    {
+      "id": 12,
+      "category": "Correctness",
+      "location": "src/render.rs:101-154",
+      "detail": "grid treats every cell as one line. A generated script contains embedded newlines, so table output places script lines outside the borders. Reproduce with devo session generate-session-script --file examples/devo.yaml --output table. Render each physical line separately."
+    },
+    {
+      "id": 13,
+      "category": "Duplicate logic",
+      "location": "src/main.rs:2476-2486,2763-2774",
+      "detail": "The session directory test maps directory entries to file names exactly as entries_of does. Reuse the existing helper while retaining the exact expected list."
+    }
+  ]
+}

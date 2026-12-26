@@ -1,0 +1,39 @@
+{
+  "base": "dcc9b0b961ceae41773379c015f7d703b5509a75",
+  "environment": "Codex Cloud Debian 13 x86_64, rustc 1.100.1, tmux 3.5a",
+  "command": "cargo test --locked --all-features",
+  "timer": "Python perf_counter around Cargo including captured output. Dependencies fetched. First target cold, remaining runs warm.",
+  "wall_seconds": [
+    18.877951,
+    2.488523,
+    1.661355,
+    2.478997,
+    3.162294,
+    3.97785,
+    3.452784,
+    3.157789,
+    2.026224,
+    1.91097
+  ],
+  "warm_median_seconds": 2.488523,
+  "exit_codes": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "passed_per_run": {
+    "unit": 56,
+    "e2e": 13,
+    "example_plan": 3
+  },
+  "failed": 0,
+  "ignored": 0,
+  "observed_flakes": []
+}
