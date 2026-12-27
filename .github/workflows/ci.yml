@@ -92,6 +92,11 @@ jobs:
       - name: Install Nix
         if: github.event_name != 'schedule'
         uses: cachix/install-nix-action@v32.1.1
+      - uses: nix-community/cache-nix-action@v7.0.2
+        if: github.event_name != 'schedule'
+        with:
+          primary-key: nix-test-${{ matrix.toolchain }}-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-test-pinned-${{ runner.os }}-
       - name: Add Nix tmux to PATH
         if: github.event_name != 'schedule'
         run: |
@@ -126,6 +131,11 @@ jobs:
       - name: Install Nix
         if: github.event_name != 'schedule'
         uses: cachix/install-nix-action@v32.1.1
+      - uses: nix-community/cache-nix-action@v7.0.2
+        if: github.event_name != 'schedule'
+        with:
+          primary-key: nix-coverage-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-test-pinned-${{ runner.os }}-
       - name: Add Nix tmux to PATH
         if: github.event_name != 'schedule'
         run: |
